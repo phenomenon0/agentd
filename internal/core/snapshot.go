@@ -59,6 +59,7 @@ type ToolCallSnapshot struct {
 	Arguments  json.RawMessage `json:"arguments"`
 	DedupeKey  string          `json:"dedupe_key"`
 	StartedAt  int64           `json:"started_at,omitempty"`
+	Step       int             `json:"step,omitempty"`
 }
 
 // RunConfigSnapshot captures run configuration

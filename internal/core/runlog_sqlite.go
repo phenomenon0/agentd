@@ -805,11 +805,9 @@ func (s *SQLiteRunEventStore) FindRecoverableRuns(ctx context.Context) ([]RunID,
 			(status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < ?))
 			-- Queued and waiting
 			OR status = 'queued'
-			-- Needs review but no active lease
-			OR (status = 'needs_review' AND (lease_expires_at IS NULL OR lease_expires_at < ?))
 		)
 		ORDER BY started_at ASC
-	`, now, now)
+	`, now)
 	if err != nil {
 		return nil, fmt.Errorf("find recoverable runs: %w", err)
 	}

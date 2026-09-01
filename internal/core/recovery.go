@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -213,6 +214,55 @@ func (rs *RecoveryService) scanAndRecover(ctx context.Context) error {
 }
 
 // recoverRun attempts to recover a single run
+// ErrLeaseHeld: another worker (or a not-yet-expired lease from a dead one) owns the run.
+var ErrLeaseHeld = errors.New("run lease held by another worker; retry after it expires")
+
+// RecoverNow resumes one run synchronously and returns when it ends or is interrupted.
+func (rs *RecoveryService) RecoverNow(ctx context.Context, runID RunID) error {
+	return rs.recoverRun(ctx, runID)
+}
+
+// analyze loads the latest snapshot and classifies every tool call journaled after it.
+func (rs *RecoveryService) analyze(ctx context.Context, runID RunID) (*Snapshot, uint64, *EventAnalysis, error) {
+	snapshot, afterSeq, err := rs.checkpoint.LoadLatest(ctx, runID)
+	if err != nil {
+		return nil, 0, nil, fmt.Errorf("load snapshot: %w", err)
+	}
+	if snapshot == nil {
+		afterSeq = 0
+	}
+	events, err := rs.store.Query(runID, afterSeq+1, 0)
+	if err != nil {
+		return nil, 0, nil, fmt.Errorf("query events: %w", err)
+	}
+	return snapshot, afterSeq, rs.analyzeEvents(events), nil
+}
+
+// FailInterruptedTools journals TOOL_CALL_FAILED for every non-idempotent tool call a
+// crash left half-done (so resume replays it as failed instead of re-running it),
+// then queues the run. This is the human "needs_review" decision.
+func (rs *RecoveryService) FailInterruptedTools(ctx context.Context, runID RunID) ([]string, error) {
+	_, _, analysis, err := rs.analyze(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	const reason = "interrupted by restart; not re-run"
+	var failed []string
+	for _, tc := range analysis.IncompleteNonIdempotent {
+		err := rs.store.Append(&RunEvent{
+			RunID: runID, Type: RunEventToolCallFailed, AgentID: 1,
+			Correlation: MsgID(tc.Step), DedupeKey: tc.DedupeKey,
+			Payload: &RunEventPayload{ToolCallID: tc.ToolCallID, ToolName: tc.ToolName,
+				Error: reason, Output: map[string]any{"error": reason}},
+		})
+		if err != nil && !errors.Is(err, ErrDuplicateEvent) {
+			return failed, err
+		}
+		failed = append(failed, tc.ToolName)
+	}
+	return failed, rs.store.SetRunStatus(ctx, runID, RunStatusQueued, "", "")
+}
+
 func (rs *RecoveryService) recoverRun(ctx context.Context, runID RunID) error {
 	// Try to acquire lease
 	acquired, err := rs.store.TryAcquireLease(ctx, runID, rs.config.WorkerID, rs.config.LeaseDuration)
@@ -220,30 +270,14 @@ func (rs *RecoveryService) recoverRun(ctx context.Context, runID RunID) error {
 		return fmt.Errorf("acquire lease: %w", err)
 	}
 	if !acquired {
-		return nil // Another worker got it
+		return ErrLeaseHeld
 	}
 
-	// Load latest snapshot
-	snapshot, afterSeq, err := rs.checkpoint.LoadLatest(ctx, runID)
+	snapshot, afterSeq, analysis, err := rs.analyze(ctx, runID)
 	if err != nil {
 		rs.store.ReleaseLease(ctx, runID, rs.config.WorkerID)
-		return fmt.Errorf("load snapshot: %w", err)
+		return err
 	}
-
-	// If no snapshot, we need to start from the beginning
-	if snapshot == nil {
-		afterSeq = 0
-	}
-
-	// Replay events after snapshot to find incomplete tool calls
-	events, err := rs.store.Query(runID, afterSeq+1, 0)
-	if err != nil {
-		rs.store.ReleaseLease(ctx, runID, rs.config.WorkerID)
-		return fmt.Errorf("query events: %w", err)
-	}
-
-	// Analyze events for incomplete tool calls
-	analysis := rs.analyzeEvents(events)
 
 	// Handle incomplete non-idempotent tools
 	if len(analysis.IncompleteNonIdempotent) > 0 {
@@ -259,6 +293,9 @@ func (rs *RecoveryService) recoverRun(ctx context.Context, runID RunID) error {
 
 	// Update snapshot with completed tools from replay
 	if snapshot != nil {
+		if snapshot.AgentLoop.CompletedTools == nil { // omitempty drops the empty map on the way through JSON
+			snapshot.AgentLoop.CompletedTools = make(map[string]string)
+		}
 		for dedupeKey, outputHash := range analysis.CompletedTools {
 			snapshot.AgentLoop.CompletedTools[dedupeKey] = outputHash
 		}
@@ -278,10 +315,13 @@ func (rs *RecoveryService) recoverRun(ctx context.Context, runID RunID) error {
 		// Start heartbeat
 		go rs.heartbeatLoop(runCtx, runID)
 
-		// Execute the run
+		// Execute the run; ctx cancellation is an interruption, not a failure
 		if err := rs.onRunReady(runCtx, runID, snapshot, afterSeq); err != nil {
-			// Mark run as failed
+			if errors.Is(err, context.Canceled) {
+				return err
+			}
 			rs.store.SetRunStatus(ctx, runID, RunStatusFailed, "", err.Error())
+			return err
 		}
 	}
 
@@ -356,6 +396,7 @@ func (rs *RecoveryService) analyzeEvents(events []*RunEvent) *EventAnalysis {
 					Arguments:  mustMarshal(payload.Input),
 					DedupeKey:  dedupeKey,
 					StartedAt:  event.Timestamp.Unix(),
+					Step:       int(event.Correlation),
 				}
 			}
 

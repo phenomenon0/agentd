@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/phenomenon0/agentd/internal/server"
 )
@@ -129,7 +133,58 @@ func main() {
 		config.WorkspaceRoot = wd
 	}
 
-	if err := server.Run(config); err != nil {
+	args := os.Args[1:]
+	cmd := "serve"
+	if len(args) > 0 {
+		cmd, args = args[0], args[1:]
+	}
+	if cmd == "serve" {
+		if err := server.Run(config); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	// CLI paths: same store and recovery service, no HTTP listener, no scan loop
+	s, err := server.NewServer(config)
+	if err != nil {
 		log.Fatal(err)
+	}
+	defer s.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	switch cmd {
+	case "run":
+		if len(args) == 0 {
+			log.Fatal("usage: agentd run <prompt>")
+		}
+		res, err := s.RunPrompt(ctx, strings.Join(args, " "), os.Stdout)
+		if errors.Is(err, context.Canceled) {
+			fmt.Println("interrupted; resume with: agentd resume", res.RunID)
+			return
+		}
+		if err != nil {
+			log.Fatalf("run: %v", err)
+		}
+		fmt.Println(res.Output)
+	case "resume":
+		if len(args) == 0 {
+			log.Fatal("usage: agentd resume <run_id> [--fail-interrupted]")
+		}
+		err := s.ResumeRun(ctx, args[0], len(args) > 1 && args[1] == "--fail-interrupted", os.Stdout)
+		if errors.Is(err, context.Canceled) {
+			fmt.Println("interrupted; resume with: agentd resume", args[0])
+			return
+		}
+		if err != nil {
+			log.Fatalf("resume: %v", err)
+		}
+	case "runs":
+		if err := s.PrintRuns(os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+	default:
+		log.Fatalf("unknown command %q (serve|run|resume|runs)", cmd)
 	}
 }

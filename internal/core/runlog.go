@@ -32,6 +32,7 @@ const (
 	RunEventRunCompleted RunEventType = "RUN_COMPLETED"
 	RunEventRunFailed    RunEventType = "RUN_FAILED"
 	RunEventRunCancelled RunEventType = "RUN_CANCELLED"
+	RunEventRunResumed   RunEventType = "RUN_RESUMED"
 
 	// Step events
 	RunEventStepStarted   RunEventType = "STEP_STARTED"
@@ -118,10 +119,12 @@ type RunEventPayload struct {
 	DiffSummary string `json:"diff_summary,omitempty"`
 
 	// LLM events
-	Model            string `json:"model,omitempty"`
-	PromptTokens     int    `json:"prompt_tokens,omitempty"`
-	CompletionTokens int    `json:"completion_tokens,omitempty"`
-	TotalTokens      int    `json:"total_tokens,omitempty"`
+	Model            string       `json:"model,omitempty"`
+	PromptTokens     int          `json:"prompt_tokens,omitempty"`
+	CompletionTokens int          `json:"completion_tokens,omitempty"`
+	TotalTokens      int          `json:"total_tokens,omitempty"`
+	Message          *ChatMessage `json:"message,omitempty"` // LLM_CALL_COMPLETED: the assistant turn, replayed on resume
+	FinishReason     string       `json:"finish_reason,omitempty"`
 
 	// Mode events
 	OldMode  AgentMode      `json:"old_mode,omitempty"`
@@ -154,6 +157,10 @@ type RunConfig struct {
 	MaxSteps       int       `json:"max_steps,omitempty"`
 	AllowedTools   []string  `json:"allowed_tools,omitempty"`
 	DeniedTools    []string  `json:"denied_tools,omitempty"`
+	// Journaled so a resume can rebuild the same loop (api key is never persisted)
+	LLMBaseURL    string `json:"llm_base_url,omitempty"`
+	LLMModel      string `json:"llm_model,omitempty"`
+	ToolBridgeURL string `json:"tool_bridge_url,omitempty"`
 }
 
 // RunLog provides append-only event logging for agent runs

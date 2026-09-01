@@ -11,6 +11,7 @@ package core
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -198,45 +199,24 @@ func (a *AgentLoop) RunWithID(ctx context.Context, userQuery string, runID RunID
 // RunWithMessages executes the agent loop with full conversation history
 // This is the preferred method when integrating with chat UIs that maintain history
 func (a *AgentLoop) RunWithMessages(ctx context.Context, messages []ChatMessage, userQuery string, runID RunID, threadID string) (*RunResult, error) {
-	startTime := time.Now()
 	a.runID = runID
 	a.step = 0
 
-	result := &RunResult{
-		RunID: a.runID,
-	}
-
-	// =========================================================================
-	// 8-Hour Runtime: Create run-level context with deadline
-	// =========================================================================
-	var runCtx context.Context
-	var runCancel context.CancelFunc
-	if a.config.RunTimeout > 0 {
-		runDeadline := time.Now().Add(a.config.RunTimeout)
-		runCtx, runCancel = context.WithDeadline(ctx, runDeadline)
-	} else {
-		runCtx, runCancel = context.WithCancel(ctx)
-	}
-	defer runCancel()
-
-	// =========================================================================
-	// Start run first (creates the run record in the database)
-	// =========================================================================
 	runConfig := &RunConfig{
 		Mode:          a.config.Mode,
 		UserQuery:     userQuery,
 		WorkspaceRoot: a.config.WorkspaceRoot,
 		MaxSteps:      a.config.MaxSteps,
 		TimeoutSec:    int(a.config.RunTimeout.Seconds()),
+		LLMBaseURL:    a.config.LLM.BaseURL,
+		LLMModel:      a.config.LLM.Model,
+		ToolBridgeURL: a.config.ToolBridgeURL,
 	}
 	if err := a.runLog.StartRunWithThread(a.runID, threadID, runConfig); err != nil {
 		return nil, fmt.Errorf("failed to start run: %w", err)
 	}
 
-	// =========================================================================
-	// 8-Hour Runtime: Acquire lease for this run (now that it exists)
-	// =========================================================================
-	acquired, err := a.store.TryAcquireLease(runCtx, a.runID, a.workerID, 30*time.Second)
+	acquired, err := a.store.TryAcquireLease(ctx, a.runID, a.workerID, 30*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("failed to acquire lease: %w", err)
 	}
@@ -245,168 +225,203 @@ func (a *AgentLoop) RunWithMessages(ctx context.Context, messages []ChatMessage,
 	}
 	defer a.store.ReleaseLease(context.Background(), a.runID, a.workerID)
 
-	// Start heartbeat goroutine
-	heartbeatCtx, heartbeatCancel := context.WithCancel(runCtx)
+	heartbeatCtx, heartbeatCancel := context.WithCancel(ctx)
 	defer heartbeatCancel()
 	go a.heartbeatLoop(heartbeatCtx, a.runID)
 
+	// Initialize messages with system prompt + provided history
+	a.messages = []ChatMessage{{Role: "system", Content: a.buildSystemPrompt()}}
+	for _, m := range messages {
+		if m.Role != "system" {
+			a.messages = append(a.messages, m)
+		}
+	}
+	// Step-0 snapshot: a crash at any point has something to resume from
+	a.checkpointIfNeeded(ctx, true)
+
+	return a.loop(ctx)
+}
+
+// Resume continues a run from its latest snapshot (nil = rebuild from RUN_STARTED).
+// The caller owns the lease and heartbeat. Steps already in the journal are replayed
+// from it (LLM message by llm:<step>, tool results by tool:<step>:<id>), not re-executed.
+func (a *AgentLoop) Resume(ctx context.Context, runID RunID, snap *Snapshot) (*RunResult, error) {
+	a.runID = runID
+	if snap != nil {
+		a.step = snap.AgentLoop.Step
+		a.messages = snap.AgentLoop.Messages
+	} else {
+		started, err := a.store.QueryByType(runID, RunEventRunStarted)
+		if err != nil || len(started) == 0 {
+			return nil, fmt.Errorf("run %s has no snapshot and no RUN_STARTED event", runID)
+		}
+		p, _ := started[0].Payload.(*RunEventPayload)
+		if p == nil || p.RunConfig == nil {
+			return nil, fmt.Errorf("run %s: RUN_STARTED has no config", runID)
+		}
+		a.step = 0
+		a.messages = []ChatMessage{{Role: "system", Content: a.buildSystemPrompt()}, {Role: "user", Content: p.RunConfig.UserQuery}}
+	}
+	a.runLog.Emit(&RunEvent{RunID: runID, Type: RunEventRunResumed, Payload: &RunEventPayload{StepIndex: a.step}})
+	return a.loop(ctx)
+}
+
+// loop drives steps until the model stops, a limit hits, or ctx ends.
+// ctx cancellation leaves the run resumable (no RUN_COMPLETED/FAILED is written).
+func (a *AgentLoop) loop(ctx context.Context) (*RunResult, error) {
+	startTime := time.Now()
+	result := &RunResult{RunID: a.runID}
+
+	var runCtx context.Context
+	var runCancel context.CancelFunc
+	if a.config.RunTimeout > 0 {
+		runCtx, runCancel = context.WithDeadline(ctx, time.Now().Add(a.config.RunTimeout))
+	} else {
+		runCtx, runCancel = context.WithCancel(ctx)
+	}
+	defer runCancel()
+
+	interrupted := false
 	defer func() {
 		result.Duration = time.Since(startTime)
+		if interrupted {
+			return
+		}
 		if result.Error != "" {
 			a.runLog.EndRun(a.runID, false, result.Error)
 		} else {
 			a.runLog.EndRun(a.runID, true, "")
 		}
 	}()
-
-	// Initialize messages with system prompt + provided history
-	systemPrompt := a.buildSystemPrompt()
-	a.messages = []ChatMessage{
-		{Role: "system", Content: systemPrompt},
-	}
-	// Append the conversation history (filtering out any existing system messages)
-	for _, m := range messages {
-		if m.Role != "system" {
-			a.messages = append(a.messages, m)
-		}
+	interrupt := func() (*RunResult, error) {
+		interrupted = true
+		result.Error = "interrupted"
+		return result, runCtx.Err()
 	}
 
-	// Main execution loop
 	for a.step < a.config.MaxSteps {
-		// =====================================================================
-		// 8-Hour Runtime: Check run context (timeout/cancellation)
-		// =====================================================================
 		select {
 		case <-runCtx.Done():
 			if runCtx.Err() == context.DeadlineExceeded {
 				result.Error = "run timeout exceeded"
 				a.store.SetRunStatus(runCtx, a.runID, RunStatusTimedOut, "", "run timeout exceeded")
-				// Checkpoint before exiting
 				a.checkpointIfNeeded(runCtx, true)
 				return result, fmt.Errorf("run timeout exceeded after %v", a.config.RunTimeout)
 			}
-			result.Error = "cancelled"
-			return result, runCtx.Err()
+			return interrupt()
 		default:
 		}
 
-		// =====================================================================
-		// 8-Hour Runtime: Check for pause request
-		// =====================================================================
 		info, _ := a.store.GetRunInfo(runCtx, a.runID)
 		if info != nil && info.Status == RunStatusPausedRequested {
-			// Checkpoint and pause
 			a.checkpointIfNeeded(runCtx, true)
 			a.store.SetRunStatus(runCtx, a.runID, RunStatusPaused, "user_requested", "")
+			interrupted = true
 			result.Error = "paused by user"
 			return result, fmt.Errorf("run paused by user request")
 		}
 
 		a.step++
-
-		// Update progress
 		a.store.UpdateRunProgress(runCtx, a.runID, a.step, nil, nil, nil)
-
-		// Emit step started
 		a.runLog.EmitStep(a.runID, a.step, fmt.Sprintf("Step %d", a.step), true)
 
-		// =====================================================================
-		// 8-Hour Runtime: Create step context that wraps EVERYTHING
-		// Clamp to remaining run time if less than step timeout
-		// =====================================================================
 		stepTimeout := a.config.StepTimeout
 		if deadline, ok := runCtx.Deadline(); ok {
-			remaining := time.Until(deadline)
-			if remaining < stepTimeout {
+			if remaining := time.Until(deadline); remaining < stepTimeout {
 				stepTimeout = remaining
 			}
 		}
 		stepCtx, stepCancel := context.WithTimeout(runCtx, stepTimeout)
 
-		// Call LLM (under stepCtx)
-		resp, err := a.llm.CompletionWithTools(stepCtx, a.messages, a.config.Tools.Defs())
-
+		msg, finishReason, err := a.completeStep(stepCtx)
 		if err != nil {
 			stepCancel()
+			if runCtx.Err() == context.Canceled {
+				return interrupt()
+			}
 			result.Error = fmt.Sprintf("LLM error: %v", err)
 			return result, err
 		}
-
-		if len(resp.Choices) == 0 {
-			stepCancel()
-			result.Error = "no response from LLM"
-			return result, fmt.Errorf("no response from LLM")
-		}
-
-		choice := resp.Choices[0]
-		msg := choice.Message
-
-		// Add assistant message to history
 		a.messages = append(a.messages, msg)
 
-		// Check if we're done
-		if choice.FinishReason == "stop" && len(msg.ToolCalls) == 0 {
+		if finishReason == "stop" && len(msg.ToolCalls) == 0 {
 			stepCancel()
 			result.Success = true
 			result.Output = msg.Content
 			result.StepsUsed = a.step
-
-			// Emit assistant text message for AG-UI clients
 			if msg.Content != "" {
 				a.runLog.EmitAssistantMessage(a.runID, msg.Content)
 			}
-
 			a.runLog.EmitStep(a.runID, a.step, "Completed", false)
-
-			// Final checkpoint
 			a.checkpointIfNeeded(runCtx, true)
 			return result, nil
 		}
 
-		// Process tool calls (under stepCtx)
 		for _, toolCall := range msg.ToolCalls {
 			result.ToolsCalled++
-
-			// Execute tool with stepCtx (not parent ctx)
 			toolResult, err := a.executeToolCall(stepCtx, toolCall)
 			if err != nil {
-				// Add error result to messages
-				a.messages = append(a.messages, ChatMessage{
-					Role:       "tool",
-					ToolCallID: toolCall.ID,
-					Content:    fmt.Sprintf("Error: %v", err),
-				})
+				if runCtx.Err() == context.Canceled {
+					break
+				}
+				a.messages = append(a.messages, ChatMessage{Role: "tool", ToolCallID: toolCall.ID, Content: fmt.Sprintf("Error: %v", err)})
 				continue
 			}
-
-			// Add tool result to messages (truncate if too long to save context)
 			content := toolResult
 			if len(content) > 4000 {
 				content = content[:4000] + "\n... [truncated, " + fmt.Sprintf("%d", len(toolResult)-4000) + " more bytes]"
 			}
-			a.messages = append(a.messages, ChatMessage{
-				Role:       "tool",
-				ToolCallID: toolCall.ID,
-				Content:    content,
-			})
+			a.messages = append(a.messages, ChatMessage{Role: "tool", ToolCallID: toolCall.ID, Content: content})
+		}
+		stepCancel()
+		if runCtx.Err() == context.Canceled {
+			return interrupt() // don't snapshot half-finished tool results
 		}
 
-		stepCancel() // Release step context after all operations
-
 		a.runLog.EmitStep(a.runID, a.step, fmt.Sprintf("Step %d completed", a.step), false)
-
-		// =====================================================================
-		// 8-Hour Runtime: Checkpoint if needed
-		// =====================================================================
 		a.checkpointIfNeeded(runCtx, false)
 	}
 
 	result.Error = "max steps reached"
 	result.StepsUsed = a.step
-
-	// Final checkpoint
 	a.checkpointIfNeeded(runCtx, true)
 	return result, fmt.Errorf("max steps reached")
+}
+
+// llmDedupeKey: exactly one LLM_CALL_COMPLETED per step survives in the journal.
+func llmDedupeKey(step int) string { return fmt.Sprintf("llm:%d", step) }
+
+// completeStep returns this step's assistant turn: from the journal when the step
+// already ran (resume), else from the model — journaled before any tool starts so
+// tool_call_ids are stable across restarts.
+func (a *AgentLoop) completeStep(ctx context.Context) (ChatMessage, string, error) {
+	key := llmDedupeKey(a.step)
+	if ev, _ := a.store.GetEventByDedupeKey(ctx, a.runID, key); ev != nil {
+		if p, ok := ev.Payload.(*RunEventPayload); ok && p != nil && p.Message != nil {
+			return *p.Message, p.FinishReason, nil
+		}
+	}
+	model := a.config.LLM.Model
+	a.runLog.Emit(&RunEvent{RunID: a.runID, Type: RunEventLLMCallStarted, Correlation: MsgID(a.step), Payload: &RunEventPayload{Model: model}})
+	start := time.Now()
+	resp, err := a.llm.CompletionWithTools(ctx, a.messages, a.config.Tools.Defs())
+	if err == nil && len(resp.Choices) == 0 {
+		err = fmt.Errorf("no response from LLM")
+	}
+	if err != nil {
+		a.runLog.Emit(&RunEvent{RunID: a.runID, Type: RunEventLLMCallFailed, Correlation: MsgID(a.step),
+			Payload: &RunEventPayload{Model: model, Error: err.Error(), DurationMs: time.Since(start).Milliseconds()}})
+		return ChatMessage{}, "", err
+	}
+	ch := resp.Choices[0]
+	err = a.runLog.Emit(&RunEvent{RunID: a.runID, Type: RunEventLLMCallCompleted, Correlation: MsgID(a.step), DedupeKey: key,
+		Payload: &RunEventPayload{Model: resp.Model, Message: &ch.Message, FinishReason: ch.FinishReason,
+			DurationMs: time.Since(start).Milliseconds(), PromptTokens: resp.Usage.PromptTokens,
+			CompletionTokens: resp.Usage.CompletionTokens, TotalTokens: resp.Usage.TotalTokens}})
+	if err != nil {
+		return ChatMessage{}, "", fmt.Errorf("journal LLM call: %w", err)
+	}
+	return ch.Message, ch.FinishReason, nil
 }
 
 // heartbeatLoop extends the lease periodically
@@ -478,23 +493,20 @@ func (a *AgentLoop) executeToolCall(ctx context.Context, toolCall ToolCall) (str
 	// =========================================================================
 	dedupeKey := toolDedupeKey(a.step, toolCallID)
 
-	// Check if this tool call was already completed (recovery scenario)
-	if exists, _ := a.store.HasDedupeKey(ctx, a.runID, dedupeKey); exists {
-		// Tool already executed - retrieve cached result
-		event, err := a.store.GetEventByDedupeKey(ctx, a.runID, dedupeKey)
-		if err == nil && event != nil && event.Type == RunEventToolCallCompleted {
-			if payload, ok := event.Payload.(*RunEventPayload); ok && payload != nil {
-				if output, ok := payload.Output.(string); ok {
-					return output, nil
-				}
-				// Try to serialize output
-				if payload.Output != nil {
-					outputBytes, _ := json.Marshal(payload.Output)
-					return string(outputBytes), nil
-				}
+	// Already journaled (resume): replay the outcome instead of re-running
+	if ev, _ := a.store.GetEventByDedupeKey(ctx, a.runID, dedupeKey); ev != nil {
+		if p, ok := ev.Payload.(*RunEventPayload); ok && p != nil {
+			if ev.Type == RunEventToolCallFailed {
+				return "", fmt.Errorf("%s", cmp.Or(p.Error, "tool failed"))
+			}
+			if out, ok := p.Output.(string); ok {
+				return out, nil
+			}
+			if p.Output != nil {
+				b, _ := json.Marshal(p.Output)
+				return string(b), nil
 			}
 		}
-		// If we can't retrieve the result, we'll re-execute (better than failing)
 	}
 
 	// =========================================================================
@@ -536,6 +548,9 @@ func (a *AgentLoop) executeToolCall(ctx context.Context, toolCall ToolCall) (str
 	// Phase 3: Emit ToolResult (with dedupe_key for recovery verification)
 	// =========================================================================
 	if err != nil {
+		if ctx.Err() == context.Canceled {
+			return "", err // interrupted, not failed: recovery decides (idempotent → re-run, else needs_review)
+		}
 		a.emitToolResultWithDedupe(toolCallID, toolName, dedupeKey,
 			map[string]any{"error": err.Error()}, duration, true)
 		return "", err

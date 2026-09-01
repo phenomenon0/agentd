@@ -10,9 +10,12 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -46,9 +49,9 @@ type ServerConfig struct {
 func DefaultServerConfig() ServerConfig {
 	homeDir, _ := os.UserHomeDir()
 	return ServerConfig{
-		Port:          4243,
+		Port:          4245,
 		Host:          "0.0.0.0",
-		DBPath:        filepath.Join(homeDir, ".agentgo", "runs.db"),
+		DBPath:        filepath.Join(homeDir, ".agentd", "agentd.db"),
 		DefaultMode:   "BUILD",
 		LLMBaseURL:    "http://localhost:8080/v1", // llama.cpp default
 		LLMModel:      "default",                  // llama.cpp uses loaded model
@@ -97,14 +100,16 @@ func NewServer(config ServerConfig) (*Server, error) {
 	recoveryConfig.Tools = core.NewRegistry(tools.Builtins(nil)...) // names only; never runs a tool
 	recovery := core.NewRecoveryService(store, checkpoint, recoveryConfig)
 
-	return &Server{
+	s := &Server{
 		config:   config,
 		store:    store,
 		broker:   core.NewApprovalBroker(),
 		recovery: recovery,
 		workerID: workerID,
 		runs:     make(map[string]*runState),
-	}, nil
+	}
+	recovery.SetRunHandler(s.resumeRun)
+	return s, nil
 }
 
 func (s *Server) Close() error {
@@ -489,30 +494,11 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 		threadID = uuid.New().String()
 	}
 
-	// Create agent loop config
-	loopConfig := core.AgentLoopConfig{
-		WorkspaceRoot: workspace,
-		LLM: core.LLMClientConfig{
-			BaseURL: llmBaseURL,
-			Model:   llmModel,
-			APIKey:  llmAPIKey,
-			Timeout: 120 * time.Second,
-		},
-		Mode:          core.ParseAgentMode(mode),
-		MaxSteps:      maxSteps,
-		StepTimeout:   5 * time.Minute,
-		ToolBridgeURL: req.ToolBridgeURL,
-	}
-
-	ws, err := core.NewWorkspace(core.DefaultWorkspaceConfig(workspace))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to create workspace: %v", err))
-		return
-	}
-	loopConfig.Tools = core.NewRegistry(tools.Builtins(ws)...)
-
-	// Create agent loop
-	loop, err := core.NewAgentLoop(loopConfig, s.store, s.broker)
+	loop, err := s.newLoop(loopParams{
+		workspace: workspace, mode: core.ParseAgentMode(mode), maxSteps: maxSteps,
+		llm:           core.LLMClientConfig{BaseURL: llmBaseURL, Model: llmModel, APIKey: llmAPIKey, Timeout: 120 * time.Second},
+		toolBridgeURL: req.ToolBridgeURL,
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to create agent: %v", err))
 		return
@@ -655,8 +641,22 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 
 	// Only allow resume from paused states
 	switch info.Status {
-	case core.RunStatusPaused, core.RunStatusPausedRequested, core.RunStatusNeedsReview:
+	case core.RunStatusPaused, core.RunStatusPausedRequested:
 		// OK to resume
+	case core.RunStatusNeedsReview:
+		// A crash interrupted a non-idempotent tool; the human decides to write it off
+		if r.URL.Query().Get("interrupted") != "fail" {
+			writeError(w, http.StatusBadRequest, "run needs review: retry with ?interrupted=fail to journal the interrupted tool calls as failed and continue")
+			return
+		}
+		failed, err := s.recovery.FailInterruptedTools(r.Context(), core.RunID(runID))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		go s.recovery.RecoverNow(context.Background(), core.RunID(runID))
+		writeJSON(w, http.StatusOK, map[string]any{"run_id": runID, "status": "queued", "failed_tools": failed})
+		return
 	default:
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot resume run in status: %s", info.Status))
 		return
@@ -667,6 +667,8 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+
+	go s.recovery.RecoverNow(context.Background(), core.RunID(runID))
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"run_id":  runID,
@@ -1094,6 +1096,166 @@ func writeError(w http.ResponseWriter, status int, message string) {
 // ============================================================================
 // Main
 // ============================================================================
+
+// ============================================================================
+// Loop construction, resume, CLI entry points
+// ============================================================================
+
+type loopParams struct {
+	workspace     string
+	mode          core.AgentMode
+	maxSteps      int
+	llm           core.LLMClientConfig
+	toolBridgeURL string
+}
+
+// newLoop is the one place a loop is built: HTTP start, resume, and CLI all use it.
+func (s *Server) newLoop(p loopParams) (*core.AgentLoop, error) {
+	ws, err := core.NewWorkspace(core.DefaultWorkspaceConfig(p.workspace))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create workspace: %w", err)
+	}
+	return core.NewAgentLoop(core.AgentLoopConfig{
+		WorkspaceRoot: p.workspace,
+		LLM:           p.llm,
+		Mode:          p.mode,
+		MaxSteps:      p.maxSteps,
+		StepTimeout:   5 * time.Minute,
+		ToolBridgeURL: p.toolBridgeURL,
+		Tools:         core.NewRegistry(tools.Builtins(ws)...),
+	}, s.store, s.broker)
+}
+
+// resumeRun is the RecoveryService handler: rebuild the loop from the run's journaled
+// config and continue it. LLM api keys are never journaled, so a resumed run on a keyed
+// remote provider will fail auth — local backends are the M1 target.
+func (s *Server) resumeRun(ctx context.Context, runID core.RunID, snap *core.Snapshot, _ uint64) error {
+	started, err := s.store.QueryByType(runID, core.RunEventRunStarted)
+	if err != nil || len(started) == 0 {
+		return fmt.Errorf("run %s: no RUN_STARTED event", runID)
+	}
+	p, _ := started[0].Payload.(*core.RunEventPayload)
+	if p == nil || p.RunConfig == nil {
+		return fmt.Errorf("run %s: RUN_STARTED has no config", runID)
+	}
+	rc := p.RunConfig
+	loop, err := s.newLoop(loopParams{
+		workspace: cmp.Or(rc.WorkspaceRoot, s.config.WorkspaceRoot), mode: rc.Mode, maxSteps: cmp.Or(rc.MaxSteps, 50),
+		llm: core.LLMClientConfig{BaseURL: cmp.Or(rc.LLMBaseURL, s.config.LLMBaseURL),
+			Model: cmp.Or(rc.LLMModel, s.config.LLMModel), Timeout: 120 * time.Second},
+		toolBridgeURL: rc.ToolBridgeURL,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = loop.Resume(ctx, runID, snap)
+	return err
+}
+
+// RunPrompt starts one AUTO-mode run from the CLI and streams its journal to out.
+func (s *Server) RunPrompt(ctx context.Context, prompt string, out io.Writer) (*core.RunResult, error) {
+	loop, err := s.newLoop(loopParams{
+		workspace: s.config.WorkspaceRoot, mode: core.ParseAgentMode("AUTO"), maxSteps: 50,
+		llm: core.LLMClientConfig{BaseURL: s.config.LLMBaseURL, Model: s.config.LLMModel, Timeout: 120 * time.Second},
+	})
+	if err != nil {
+		return nil, err
+	}
+	runID := core.RunID(uuid.New().String())
+	fmt.Fprintf(out, "run %s\n", runID)
+	defer s.tail(runID, out)()
+	return loop.RunWithID(ctx, prompt, runID)
+}
+
+// ResumeRun continues an interrupted run from the CLI.
+func (s *Server) ResumeRun(ctx context.Context, runID string, failInterrupted bool, out io.Writer) error {
+	id := core.RunID(runID)
+	if failInterrupted {
+		failed, err := s.recovery.FailInterruptedTools(ctx, id)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "journaled as failed: %v\n", failed)
+	}
+	defer s.tail(id, out)()
+	err := s.recovery.RecoverNow(ctx, id)
+	if errors.Is(err, core.ErrLeaseHeld) {
+		if info, e := s.store.GetRunInfo(ctx, id); e == nil {
+			return fmt.Errorf("%w (status %s, lease expires %s)", err, info.Status, leaseStr(info.LeaseExpiresAt))
+		}
+	}
+	return err
+}
+
+// PrintRuns lists recent runs, newest first.
+func (s *Server) PrintRuns(out io.Writer) error {
+	ids, err := s.store.ListRuns("", 20)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		info, err := s.store.GetRunInfo(context.Background(), id)
+		if err != nil {
+			continue
+		}
+		fmt.Fprintf(out, "%s  %-16s step %-3d %s\n", id, info.Status, info.CurrentStep, info.StartedAt.Format(time.DateTime))
+	}
+	return nil
+}
+
+// tail prints new journal events for runID to out; call the returned func to stop.
+func (s *Server) tail(runID core.RunID, out io.Writer) func() {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	last, _ := s.store.GetLastSeqNum(runID)
+	go func() {
+		defer close(done)
+		for ev := range s.store.TailChannel(ctx, runID, last, 200*time.Millisecond) {
+			fmt.Fprintf(out, "%4d %-20s %s\n", ev.SeqNum, ev.Type, eventSummary(ev))
+		}
+	}()
+	return func() { // TailChannel closes itself once the run is completed/failed
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			cancel()
+			<-done
+		}
+	}
+}
+
+func eventSummary(ev *core.RunEvent) string {
+	p, _ := ev.Payload.(*core.RunEventPayload)
+	if p == nil {
+		return ""
+	}
+	switch {
+	case p.Error != "":
+		return "error: " + p.Error
+	case p.ToolName != "":
+		args, _ := json.Marshal(p.Input)
+		return p.ToolName + " " + trunc(string(args), 80)
+	case p.Message != nil:
+		return trunc(p.Message.Content, 80)
+	case p.StepDescription != "":
+		return p.StepDescription
+	}
+	return ""
+}
+
+func leaseStr(t *time.Time) string {
+	if t == nil {
+		return "unknown"
+	}
+	return t.Format(time.TimeOnly)
+}
+
+func trunc(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "…"
+	}
+	return s
+}
 
 // Run serves config until SIGINT/SIGTERM.
 func Run(config ServerConfig) error {
