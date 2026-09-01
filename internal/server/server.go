@@ -1,0 +1,1150 @@
+// ============================================================================
+// Agent-GO HTTP Server
+// ============================================================================
+// Provides:
+// - REST API for managing agent runs
+// - SSE streaming for real-time events
+// - Approval/rejection endpoints for interrupts
+// - Health check and status endpoints
+
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/phenomenon0/agentd/internal/core"
+	"github.com/phenomenon0/agentd/internal/tools"
+
+	"github.com/google/uuid"
+)
+
+// ============================================================================
+// Server Configuration
+// ============================================================================
+
+type ServerConfig struct {
+	Port          int    `json:"port"`
+	Host          string `json:"host"`
+	DBPath        string `json:"db_path"`
+	DefaultMode   string `json:"default_mode"`
+	LLMBaseURL    string `json:"llm_base_url"`
+	LLMModel      string `json:"llm_model"`
+	WorkspaceRoot string `json:"workspace_root"`
+}
+
+func DefaultServerConfig() ServerConfig {
+	homeDir, _ := os.UserHomeDir()
+	return ServerConfig{
+		Port:          4243,
+		Host:          "0.0.0.0",
+		DBPath:        filepath.Join(homeDir, ".agentgo", "runs.db"),
+		DefaultMode:   "BUILD",
+		LLMBaseURL:    "http://localhost:8080/v1", // llama.cpp default
+		LLMModel:      "default",                  // llama.cpp uses loaded model
+		WorkspaceRoot: ".",
+	}
+}
+
+// ============================================================================
+// Server
+// ============================================================================
+
+type Server struct {
+	config   ServerConfig
+	store    *core.SQLiteRunEventStore
+	broker   *core.ApprovalBroker
+	recovery *core.RecoveryService
+	workerID string
+
+	// Active runs
+	mu   sync.RWMutex
+	runs map[string]*runState
+}
+
+type runState struct {
+	loop   *core.AgentLoop
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func NewServer(config ServerConfig) (*Server, error) {
+	// Create store
+	store, err := core.NewSQLiteRunEventStoreDefault(config.DBPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create store: %w", err)
+	}
+
+	// Generate worker ID
+	workerID := uuid.New().String()
+
+	// Create checkpoint manager with defaults
+	checkpoint := core.NewCheckpointManager(store, core.DefaultCheckpointConfig())
+
+	// Create recovery service
+	recoveryConfig := core.DefaultRecoveryConfig()
+	recoveryConfig.WorkerID = workerID
+	recoveryConfig.Tools = core.NewRegistry(tools.Builtins(nil)...) // names only; never runs a tool
+	recovery := core.NewRecoveryService(store, checkpoint, recoveryConfig)
+
+	return &Server{
+		config:   config,
+		store:    store,
+		broker:   core.NewApprovalBroker(),
+		recovery: recovery,
+		workerID: workerID,
+		runs:     make(map[string]*runState),
+	}, nil
+}
+
+func (s *Server) Close() error {
+	return s.store.Close()
+}
+
+// ============================================================================
+// HTTP Handlers
+// ============================================================================
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// CORS headers
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+
+	if r.Method == "OPTIONS" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// Route requests
+	switch {
+	case r.URL.Path == "/health":
+		s.handleHealth(w, r)
+	case r.URL.Path == "/providers":
+		s.handleProviders(w, r)
+	case r.URL.Path == "/runs" && r.Method == "GET":
+		s.handleListRuns(w, r)
+	case r.URL.Path == "/runs" && r.Method == "POST":
+		s.handleStartRun(w, r)
+	case matchPath(r.URL.Path, "/runs/*/events"):
+		s.handleRunEvents(w, r)
+	case matchPath(r.URL.Path, "/runs/*/pause"):
+		s.handlePause(w, r)
+	case matchPath(r.URL.Path, "/runs/*/resume"):
+		s.handleResume(w, r)
+	case matchPath(r.URL.Path, "/runs/*/status"):
+		s.handleGetRunStatus(w, r)
+	case matchPath(r.URL.Path, "/runs/*/approve"):
+		s.handleApprove(w, r)
+	case matchPath(r.URL.Path, "/runs/*/reject"):
+		s.handleReject(w, r)
+	case matchPath(r.URL.Path, "/runs/*"):
+		s.handleGetRun(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// matchPath checks if path matches pattern with * wildcards
+func matchPath(path, pattern string) bool {
+	// Simple implementation - just check prefix/suffix
+	parts := splitPattern(pattern)
+	if len(parts) != 2 {
+		return path == pattern
+	}
+	return len(path) > len(parts[0])+len(parts[1]) &&
+		path[:len(parts[0])] == parts[0] &&
+		path[len(path)-len(parts[1]):] == parts[1]
+}
+
+func splitPattern(pattern string) []string {
+	for i, c := range pattern {
+		if c == '*' {
+			return []string{pattern[:i], pattern[i+1:]}
+		}
+	}
+	return nil
+}
+
+func extractRunID(path, pattern string) string {
+	parts := splitPattern(pattern)
+	if parts == nil {
+		return ""
+	}
+	return path[len(parts[0]) : len(path)-len(parts[1])]
+}
+
+// ============================================================================
+// Health Check
+// ============================================================================
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	// Check LLM availability
+	client := core.NewLLMClient(core.LLMClientConfig{
+		BaseURL: s.config.LLMBaseURL,
+		Timeout: 5 * time.Second,
+	})
+
+	llmStatus := "ok"
+	if err := client.HealthCheck(r.Context()); err != nil {
+		llmStatus = fmt.Sprintf("error: %v", err)
+	}
+
+	resp := map[string]any{
+		"status": "ok",
+		"time":   time.Now().Format(time.RFC3339),
+		"llm": map[string]string{
+			"base_url": s.config.LLMBaseURL,
+			"model":    s.config.LLMModel,
+			"status":   llmStatus,
+		},
+		"broker": s.broker.Stats(),
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// ============================================================================
+// Provider Configuration
+// ============================================================================
+
+// ProviderInfo describes an LLM provider
+type ProviderInfo struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Description  string   `json:"description"`
+	BaseURL      string   `json:"base_url"`
+	DefaultModel string   `json:"default_model"`
+	Models       []string `json:"models"`
+	RequiresKey  bool     `json:"requires_key"`
+	KeyEnvVar    string   `json:"key_env_var,omitempty"`
+	Available    bool     `json:"available"`
+}
+
+func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
+	// Check which providers are available
+	ollamaAvailable := false
+	ollamaModels := []string{}
+
+	// Check Ollama
+	ollamaURL := os.Getenv("OLLAMA_URL")
+	if ollamaURL == "" {
+		ollamaURL = "http://localhost:11434"
+	}
+	if resp, err := http.Get(ollamaURL + "/api/tags"); err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode == 200 {
+			ollamaAvailable = true
+			var tagsResp struct {
+				Models []struct {
+					Name string `json:"name"`
+				} `json:"models"`
+			}
+			if json.NewDecoder(resp.Body).Decode(&tagsResp) == nil {
+				for _, m := range tagsResp.Models {
+					ollamaModels = append(ollamaModels, m.Name)
+				}
+			}
+		}
+	}
+
+	providers := []ProviderInfo{
+		{
+			ID:           "ollama",
+			Name:         "Ollama (Local)",
+			Description:  "Run models locally - FREE, private, offline",
+			BaseURL:      ollamaURL + "/v1",
+			DefaultModel: "qwen3:8b",
+			Models:       ollamaModels,
+			RequiresKey:  false,
+			Available:    ollamaAvailable,
+		},
+		{
+			ID:           "deepseek",
+			Name:         "DeepSeek",
+			Description:  "Best value cloud LLM - $0.14/M tokens",
+			BaseURL:      "https://api.deepseek.com/v1",
+			DefaultModel: "deepseek-chat",
+			Models:       []string{"deepseek-chat", "deepseek-coder", "deepseek-reasoner"},
+			RequiresKey:  true,
+			KeyEnvVar:    "DEEPSEEK_API_KEY",
+			Available:    os.Getenv("DEEPSEEK_API_KEY") != "",
+		},
+		{
+			ID:           "cerebras",
+			Name:         "Cerebras",
+			Description:  "Ultra-fast inference - 2000+ tokens/sec",
+			BaseURL:      "https://api.cerebras.ai/v1",
+			DefaultModel: "llama-3.3-70b",
+			Models:       []string{"llama-3.3-70b", "llama3.1-8b", "qwen-3-32b"},
+			RequiresKey:  true,
+			KeyEnvVar:    "CEREBRAS_API_KEY",
+			Available:    os.Getenv("CEREBRAS_API_KEY") != "",
+		},
+		{
+			ID:           "openrouter",
+			Name:         "OpenRouter",
+			Description:  "200+ models - GPT-4, Claude, Llama, etc.",
+			BaseURL:      "https://openrouter.ai/api/v1",
+			DefaultModel: "openai/gpt-4o-mini",
+			Models:       []string{"openai/gpt-4o-mini", "openai/gpt-4o", "anthropic/claude-3-5-sonnet", "meta-llama/llama-3.1-70b"},
+			RequiresKey:  true,
+			KeyEnvVar:    "OPENROUTER_API_KEY",
+			Available:    os.Getenv("OPENROUTER_API_KEY") != "",
+		},
+		{
+			ID:           "anthropic",
+			Name:         "Anthropic (Direct)",
+			Description:  "Direct Claude API access",
+			BaseURL:      "https://api.anthropic.com/v1",
+			DefaultModel: "claude-3-5-sonnet-20241022",
+			Models:       []string{"claude-3-5-sonnet-20241022", "claude-3-opus-20240229", "claude-3-haiku-20240307"},
+			RequiresKey:  true,
+			KeyEnvVar:    "ANTHROPIC_API_KEY",
+			Available:    os.Getenv("ANTHROPIC_API_KEY") != "",
+		},
+	}
+
+	// Include current server config
+	resp := map[string]any{
+		"providers": providers,
+		"current": map[string]string{
+			"base_url": s.config.LLMBaseURL,
+			"model":    s.config.LLMModel,
+		},
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// ============================================================================
+// Run Management
+// ============================================================================
+
+// LLMConfigOverride allows per-request LLM settings
+type LLMConfigOverride struct {
+	// Provider preset: "ollama", "deepseek", "cerebras", "openrouter", "anthropic"
+	// If set, BaseURL and Model defaults are derived from the provider
+	Provider string `json:"provider,omitempty"`
+
+	// Direct config (overrides provider defaults if set)
+	BaseURL string `json:"base_url,omitempty"`
+	Model   string `json:"model,omitempty"`
+
+	// API key for cloud providers (passed from browser secret field)
+	APIKey string `json:"api_key,omitempty"`
+}
+
+// ChatMessage represents a message in the conversation
+type ChatMessage struct {
+	Role    string `json:"role"` // "user", "assistant", "system", "tool"
+	Content string `json:"content"`
+}
+
+type StartRunRequest struct {
+	// Legacy: single query (used if Messages is empty)
+	Query string `json:"query,omitempty"`
+
+	// New: full conversation history
+	Messages []ChatMessage `json:"messages,omitempty"`
+
+	// Thread ID for correlation (UI uses this to group runs)
+	ThreadID string `json:"thread_id,omitempty"`
+
+	// Workspace and mode
+	WorkspaceRoot string `json:"workspace_root,omitempty"`
+	Mode          string `json:"mode,omitempty"`
+	MaxSteps      int    `json:"max_steps,omitempty"`
+
+	// LLM config override (optional - uses server defaults if not provided)
+	LLM *LLMConfigOverride `json:"llm,omitempty"`
+
+	// Tool bridge URL for calling Control-Deck tools (image gen, etc.)
+	ToolBridgeURL string `json:"tool_bridge_url,omitempty"`
+}
+
+type StartRunResponse struct {
+	RunID string `json:"run_id"`
+}
+
+func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
+	var req StartRunRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	// Extract user query from messages or legacy query field
+	var userQuery string
+	var messages []core.ChatMessage
+
+	if len(req.Messages) > 0 {
+		// New format: use messages array
+		for _, m := range req.Messages {
+			messages = append(messages, core.ChatMessage{
+				Role:    m.Role,
+				Content: m.Content,
+			})
+		}
+		// Extract last user message as the "query" for logging
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == "user" {
+				userQuery = req.Messages[i].Content
+				break
+			}
+		}
+	} else if req.Query != "" {
+		// Legacy format: single query
+		userQuery = req.Query
+		messages = []core.ChatMessage{
+			{Role: "user", Content: req.Query},
+		}
+	} else {
+		writeError(w, http.StatusBadRequest, "either 'query' or 'messages' is required")
+		return
+	}
+
+	// Apply defaults
+	workspace := req.WorkspaceRoot
+	if workspace == "" {
+		workspace = s.config.WorkspaceRoot
+	}
+	mode := req.Mode
+	if mode == "" {
+		mode = s.config.DefaultMode
+	}
+	maxSteps := req.MaxSteps
+	if maxSteps == 0 {
+		maxSteps = 50
+	}
+
+	// LLM config: use override if provided, else server defaults
+	llmBaseURL := s.config.LLMBaseURL
+	llmModel := s.config.LLMModel
+	llmAPIKey := ""
+
+	if req.LLM != nil {
+		// Apply provider preset first (if specified)
+		if req.LLM.Provider != "" {
+			switch strings.ToLower(req.LLM.Provider) {
+			case "ollama":
+				llmBaseURL = "http://localhost:11434/v1"
+				if llmModel == "" || llmModel == "default" {
+					llmModel = "qwen3:8b"
+				}
+			case "deepseek":
+				llmBaseURL = "https://api.deepseek.com/v1"
+				if llmModel == "" || llmModel == "default" {
+					llmModel = "deepseek-chat"
+				}
+			case "deepseek-r1", "deepseek-reasoner":
+				llmBaseURL = "https://api.deepseek.com/v1"
+				llmModel = "deepseek-reasoner"
+			case "deepseek-coder":
+				llmBaseURL = "https://api.deepseek.com/v1"
+				llmModel = "deepseek-coder"
+			case "cerebras":
+				llmBaseURL = "https://api.cerebras.ai/v1"
+				if llmModel == "" || llmModel == "default" {
+					llmModel = "llama-3.3-70b"
+				}
+			case "openrouter":
+				llmBaseURL = "https://openrouter.ai/api/v1"
+				if llmModel == "" || llmModel == "default" {
+					llmModel = "openai/gpt-4o-mini"
+				}
+			case "anthropic":
+				llmBaseURL = "https://api.anthropic.com/v1"
+				if llmModel == "" || llmModel == "default" {
+					llmModel = "claude-3-5-sonnet-20241022"
+				}
+			}
+		}
+
+		// Direct overrides take precedence
+		if req.LLM.BaseURL != "" {
+			llmBaseURL = req.LLM.BaseURL
+		}
+		if req.LLM.Model != "" {
+			llmModel = req.LLM.Model
+		}
+		if req.LLM.APIKey != "" {
+			llmAPIKey = req.LLM.APIKey
+		}
+	}
+
+	// Thread ID: use provided or generate
+	threadID := req.ThreadID
+	if threadID == "" {
+		threadID = uuid.New().String()
+	}
+
+	// Create agent loop config
+	loopConfig := core.AgentLoopConfig{
+		WorkspaceRoot: workspace,
+		LLM: core.LLMClientConfig{
+			BaseURL: llmBaseURL,
+			Model:   llmModel,
+			APIKey:  llmAPIKey,
+			Timeout: 120 * time.Second,
+		},
+		Mode:          core.ParseAgentMode(mode),
+		MaxSteps:      maxSteps,
+		StepTimeout:   5 * time.Minute,
+		ToolBridgeURL: req.ToolBridgeURL,
+	}
+
+	ws, err := core.NewWorkspace(core.DefaultWorkspaceConfig(workspace))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to create workspace: %v", err))
+		return
+	}
+	loopConfig.Tools = core.NewRegistry(tools.Builtins(ws)...)
+
+	// Create agent loop
+	loop, err := core.NewAgentLoop(loopConfig, s.store, s.broker)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to create agent: %v", err))
+		return
+	}
+
+	// Create run context
+	ctx, cancel := context.WithCancel(context.Background())
+	runID := uuid.New().String()
+
+	state := &runState{
+		loop:   loop,
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+
+	s.mu.Lock()
+	s.runs[runID] = state
+	s.mu.Unlock()
+
+	// Start run in background
+	go func() {
+		defer close(state.done)
+		defer func() {
+			s.mu.Lock()
+			delete(s.runs, runID)
+			s.mu.Unlock()
+		}()
+
+		// Use RunWithMessages for full conversation history
+		result, err := loop.RunWithMessages(ctx, messages, userQuery, core.RunID(runID), threadID)
+		if err != nil {
+			log.Printf("Run %s failed: %v", runID, err)
+		} else {
+			log.Printf("Run %s completed: success=%v, steps=%d", runID, result.Success, result.StepsUsed)
+		}
+	}()
+
+	writeJSON(w, http.StatusCreated, StartRunResponse{RunID: runID})
+}
+
+func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
+	status := r.URL.Query().Get("status")
+	limit := 50
+
+	runIDs, err := s.store.ListRuns(status, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	runs := make([]map[string]any, len(runIDs))
+	for i, id := range runIDs {
+		status, _ := s.store.GetRunStatus(id)
+		runs[i] = map[string]any{
+			"run_id": string(id),
+			"status": status,
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+}
+
+func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
+	runID := extractRunID(r.URL.Path, "/runs/*")
+	if runID == "" {
+		writeError(w, http.StatusBadRequest, "invalid run ID")
+		return
+	}
+
+	status, err := s.store.GetRunStatus(core.RunID(runID))
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+
+	events, err := s.store.Query(core.RunID(runID), 0, 1000)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	// Get pending approvals
+	pending := s.broker.GetPendingRequests(core.RunID(runID))
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"run_id":            runID,
+		"status":            status,
+		"event_count":       len(events),
+		"pending_approvals": len(pending),
+	})
+}
+
+// ============================================================================
+// Pause/Resume Handlers
+// ============================================================================
+
+func (s *Server) handlePause(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+
+	runID := extractRunID(r.URL.Path, "/runs/*/pause")
+	if runID == "" {
+		writeError(w, http.StatusBadRequest, "invalid run ID")
+		return
+	}
+
+	// Mark run as pause_requested - it will pause at the next step boundary
+	if err := s.recovery.MarkRunPauseRequested(r.Context(), core.RunID(runID)); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"run_id":  runID,
+		"status":  "paused_requested",
+		"message": "Run will pause at next step boundary",
+	})
+}
+
+func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+
+	runID := extractRunID(r.URL.Path, "/runs/*/resume")
+	if runID == "" {
+		writeError(w, http.StatusBadRequest, "invalid run ID")
+		return
+	}
+
+	// Get current status to validate
+	info, err := s.store.GetRunInfo(r.Context(), core.RunID(runID))
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+
+	// Only allow resume from paused states
+	switch info.Status {
+	case core.RunStatusPaused, core.RunStatusPausedRequested, core.RunStatusNeedsReview:
+		// OK to resume
+	default:
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("cannot resume run in status: %s", info.Status))
+		return
+	}
+
+	// Mark as queued - recovery service will pick it up
+	if err := s.recovery.ResumeRunAfterApproval(r.Context(), core.RunID(runID)); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"run_id":  runID,
+		"status":  "queued",
+		"message": "Run queued for resumption",
+	})
+}
+
+func (s *Server) handleGetRunStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		writeError(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+
+	runID := extractRunID(r.URL.Path, "/runs/*/status")
+	if runID == "" {
+		writeError(w, http.StatusBadRequest, "invalid run ID")
+		return
+	}
+
+	// Get extended run info
+	info, err := s.store.GetRunInfo(r.Context(), core.RunID(runID))
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+
+	// Get pending approvals
+	pending := s.broker.GetPendingRequests(core.RunID(runID))
+
+	// Format response with all runtime information
+	resp := map[string]any{
+		"run_id":          runID,
+		"status":          string(info.Status),
+		"current_step":    info.CurrentStep,
+		"max_steps":       info.MaxSteps,
+		"run_timeout_sec": info.RunTimeoutSec,
+		"waiting_reason":  info.WaitingReason,
+		"last_error":      info.LastError,
+		"started_at":      info.StartedAt.Format(time.RFC3339),
+	}
+
+	// Add ended_at if present
+	if info.EndedAt != nil {
+		resp["ended_at"] = info.EndedAt.Format(time.RFC3339)
+	}
+
+	// Add lease info if present
+	if info.LeaseOwner != "" {
+		leaseInfo := map[string]any{
+			"owner": info.LeaseOwner,
+		}
+		if info.LeaseExpiresAt != nil {
+			leaseInfo["expires_at"] = info.LeaseExpiresAt.Format(time.RFC3339)
+		}
+		if info.LastHeartbeatAt != nil {
+			leaseInfo["last_heartbeat"] = info.LastHeartbeatAt.Format(time.RFC3339)
+		}
+		resp["lease"] = leaseInfo
+	}
+
+	// Add pending approvals
+	if len(pending) > 0 {
+		pendingList := make([]map[string]any, len(pending))
+		for i, p := range pending {
+			pendingList[i] = map[string]any{
+				"request_id":  p.RequestID,
+				"tool_name":   p.ToolName,
+				"description": p.Description,
+				"risk_level":  p.RiskLevel.String(),
+			}
+		}
+		resp["pending_approvals"] = pendingList
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// ============================================================================
+// Event Streaming / Polling
+// ============================================================================
+
+func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
+	runID := extractRunID(r.URL.Path, "/runs/*/events")
+	if runID == "" {
+		writeError(w, http.StatusBadRequest, "invalid run ID")
+		return
+	}
+
+	// Get starting sequence
+	afterSeq := uint64(0)
+	if seqStr := r.URL.Query().Get("after_seq"); seqStr != "" {
+		fmt.Sscanf(seqStr, "%d", &afterSeq)
+	}
+	// Also support from_seq for backward compatibility
+	if seqStr := r.URL.Query().Get("from_seq"); seqStr != "" {
+		fmt.Sscanf(seqStr, "%d", &afterSeq)
+	}
+
+	// Get limit for polling mode
+	limit := 0
+	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
+		fmt.Sscanf(limitStr, "%d", &limit)
+	}
+
+	// Check for polling mode vs SSE mode
+	// Polling mode: Accept: application/json or ?mode=poll
+	isPoll := r.URL.Query().Get("mode") == "poll" ||
+		r.Header.Get("Accept") == "application/json"
+
+	if isPoll {
+		s.handleRunEventsPolling(w, r, runID, afterSeq, limit)
+	} else {
+		s.handleRunEventsSSE(w, r, runID, afterSeq)
+	}
+}
+
+// handleRunEventsPolling returns events as JSON for incremental polling
+func (s *Server) handleRunEventsPolling(w http.ResponseWriter, r *http.Request, runID string, afterSeq uint64, limit int) {
+	if limit == 0 || limit > 1000 {
+		limit = 100 // Default limit
+	}
+
+	// Query events after the given sequence
+	events, err := s.store.Query(core.RunID(runID), afterSeq+1, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	// Get run status
+	status, _ := s.store.GetRunStatus(core.RunID(runID))
+
+	// Convert to AG-UI format
+	aguiEvents := make([]map[string]any, len(events))
+	var lastSeq uint64
+	for i, event := range events {
+		aguiEvents[i] = mapToAGUI(event)
+		aguiEvents[i]["seq"] = event.SeqNum
+		lastSeq = event.SeqNum
+	}
+
+	// Determine if there are more events
+	hasMore := len(events) == limit
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"run_id":   runID,
+		"status":   status,
+		"events":   aguiEvents,
+		"last_seq": lastSeq,
+		"has_more": hasMore,
+	})
+}
+
+// handleRunEventsSSE streams events via Server-Sent Events
+func (s *Server) handleRunEventsSSE(w http.ResponseWriter, r *http.Request, runID string, fromSeq uint64) {
+	// Set SSE headers
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming not supported")
+		return
+	}
+
+	// Create context for streaming
+	ctx := r.Context()
+
+	// Start tailing events
+	eventCh := s.store.TailChannel(ctx, core.RunID(runID), fromSeq, 100*time.Millisecond)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case event, ok := <-eventCh:
+			if !ok {
+				// Channel closed, run complete
+				fmt.Fprintf(w, "event: done\ndata: {\"run_id\": %q}\n\n", runID)
+				flusher.Flush()
+				return
+			}
+
+			// Convert to AG-UI format
+			aguiEvent := mapToAGUI(event)
+			aguiEvent["seq"] = event.SeqNum
+
+			data, _ := json.Marshal(aguiEvent)
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", aguiEvent["type"], string(data))
+			flusher.Flush()
+		}
+	}
+}
+
+// mapToAGUI converts Agent-GO events to AG-UI event format
+func mapToAGUI(event *core.RunEvent) map[string]any {
+	base := map[string]any{
+		"threadId":      string(event.RunID),
+		"runId":         string(event.RunID),
+		"timestamp":     event.Timestamp.Format(time.RFC3339),
+		"schemaVersion": 2,
+	}
+
+	// Helper to get toolCallId - prefer payload.ToolCallID, fallback to correlation
+	getToolCallID := func(payload *core.RunEventPayload) string {
+		if payload != nil && payload.ToolCallID != "" {
+			return payload.ToolCallID
+		}
+		return fmt.Sprintf("step-%d", event.Correlation)
+	}
+
+	switch event.Type {
+	case core.RunEventRunStarted:
+		base["type"] = "RunStarted"
+		if payload, ok := event.Payload.(*core.RunEventPayload); ok && payload.RunConfig != nil {
+			base["model"] = "agent-go"
+			base["input"] = map[string]any{
+				"format": "json",
+				"data":   payload.RunConfig.UserQuery,
+			}
+		}
+
+	case core.RunEventRunCompleted:
+		base["type"] = "RunFinished"
+
+	case core.RunEventRunFailed:
+		base["type"] = "RunError"
+		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
+			base["error"] = map[string]any{
+				"message": payload.Error,
+			}
+		}
+
+	case core.RunEventToolCallStarted:
+		base["type"] = "ToolCallStart"
+		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
+			base["toolCallId"] = getToolCallID(payload)
+			base["toolName"] = payload.ToolName
+			// Include args in ToolCallStart for convenience (AG-UI also has separate ToolCallArgs)
+			base["args"] = map[string]any{
+				"format": "json",
+				"data":   payload.Input,
+			}
+		}
+
+	case core.RunEventToolCallCompleted:
+		base["type"] = "ToolCallResult"
+		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
+			base["toolCallId"] = getToolCallID(payload)
+			base["result"] = map[string]any{
+				"format": "json",
+				"data":   payload.Output,
+			}
+			base["success"] = true
+			base["durationMs"] = payload.DurationMs
+		}
+
+	case core.RunEventToolCallFailed:
+		base["type"] = "ToolCallResult"
+		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
+			base["toolCallId"] = getToolCallID(payload)
+			base["success"] = false
+			base["result"] = map[string]any{
+				"format": "json",
+				"data":   map[string]any{"error": payload.Output},
+			}
+		}
+
+	case core.RunEventConfirmationRequested:
+		base["type"] = "InterruptRequested"
+		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
+			base["toolCallId"] = getToolCallID(payload)
+			base["toolName"] = payload.ToolName
+			base["args"] = map[string]any{
+				"format": "json",
+				"data":   payload.Input,
+			}
+		}
+
+	case core.RunEventConfirmationApproved:
+		base["type"] = "InterruptResolved"
+		base["approved"] = true
+
+	case core.RunEventConfirmationDenied:
+		base["type"] = "InterruptResolved"
+		base["approved"] = false
+
+	case core.RunEventStepStarted:
+		base["type"] = "StepStarted"
+		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
+			base["stepIndex"] = payload.StepIndex
+			base["description"] = payload.StepDescription
+		}
+
+	case core.RunEventStepCompleted:
+		base["type"] = "StepCompleted"
+		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
+			base["stepIndex"] = payload.StepIndex
+			base["description"] = payload.StepDescription
+		}
+
+	case core.RunEventTextMessageStart:
+		base["type"] = "TextMessageStart"
+		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
+			base["messageId"] = payload.MessageID
+			base["role"] = payload.Role
+		}
+
+	case core.RunEventTextMessageContent:
+		base["type"] = "TextMessageContent"
+		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
+			base["messageId"] = payload.MessageID
+			base["delta"] = payload.Delta
+		}
+
+	case core.RunEventTextMessageEnd:
+		base["type"] = "TextMessageEnd"
+		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
+			base["messageId"] = payload.MessageID
+		}
+
+	case core.RunEventArtifactCreated:
+		base["type"] = "ArtifactCreated"
+		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
+			base["toolCallId"] = getToolCallID(payload)
+			base["artifactId"] = payload.ArtifactID
+			base["url"] = payload.URL
+			base["name"] = payload.Name
+			base["mimeType"] = payload.MimeType
+		}
+
+	default:
+		base["type"] = string(event.Type)
+		base["payload"] = event.Payload
+	}
+
+	return base
+}
+
+// ============================================================================
+// Approval Handlers
+// ============================================================================
+
+func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+
+	runID := extractRunID(r.URL.Path, "/runs/*/approve")
+
+	// Get request ID from body or use first pending
+	var req struct {
+		RequestID string `json:"request_id"`
+	}
+	json.NewDecoder(r.Body).Decode(&req)
+
+	requestID := req.RequestID
+	if requestID == "" {
+		// Get first pending request
+		pending := s.broker.GetPendingRequests(core.RunID(runID))
+		if len(pending) == 0 {
+			writeError(w, http.StatusNotFound, "no pending approval requests")
+			return
+		}
+		requestID = pending[0].RequestID
+	}
+
+	if err := s.broker.Approve(requestID); err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"approved": true, "request_id": requestID})
+}
+
+func (s *Server) handleReject(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+
+	runID := extractRunID(r.URL.Path, "/runs/*/reject")
+
+	var req struct {
+		RequestID string `json:"request_id"`
+		Reason    string `json:"reason"`
+	}
+	json.NewDecoder(r.Body).Decode(&req)
+
+	requestID := req.RequestID
+	if requestID == "" {
+		pending := s.broker.GetPendingRequests(core.RunID(runID))
+		if len(pending) == 0 {
+			writeError(w, http.StatusNotFound, "no pending approval requests")
+			return
+		}
+		requestID = pending[0].RequestID
+	}
+
+	if err := s.broker.Reject(requestID, req.Reason); err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"rejected": true, "request_id": requestID})
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(data)
+}
+
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
+}
+
+// ============================================================================
+// Main
+// ============================================================================
+
+// Run serves config until SIGINT/SIGTERM.
+func Run(config ServerConfig) error {
+	// Create server
+	server, err := NewServer(config)
+	if err != nil {
+		return fmt.Errorf("failed to create server: %w", err)
+	}
+	defer server.Close()
+
+	// Start recovery service for automatic run resumption
+	recoveryCtx, recoveryCancel := context.WithCancel(context.Background())
+	if err := server.recovery.Start(recoveryCtx); err != nil {
+		log.Printf("Warning: Failed to start recovery service: %v", err)
+	} else {
+		log.Printf("  Recovery: enabled (worker=%s)", server.workerID)
+	}
+
+	// Create HTTP server
+	addr := fmt.Sprintf("%s:%d", config.Host, config.Port)
+	httpServer := &http.Server{
+		Addr:    addr,
+		Handler: server,
+	}
+
+	// Graceful shutdown
+	shutdown := make(chan os.Signal, 1)
+	signal.Notify(shutdown, syscall.SIGINT, syscall.SIGTERM)
+
+	go func() {
+		<-shutdown
+		log.Println("Shutting down...")
+
+		// Stop recovery service first
+		recoveryCancel()
+		server.recovery.Stop()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		httpServer.Shutdown(ctx)
+	}()
+
+	log.Printf("Agent-GO server starting on %s", addr)
+	log.Printf("  Workspace: %s", config.WorkspaceRoot)
+	log.Printf("  LLM: %s (%s)", config.LLMBaseURL, config.LLMModel)
+	log.Printf("  Database: %s", config.DBPath)
+
+	if err := httpServer.ListenAndServe(); err != http.ErrServerClosed {
+		return err
+	}
+
+	log.Println("Server stopped")
+	return nil
+}

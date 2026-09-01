@@ -1,0 +1,1071 @@
+// ============================================================================
+// SQLite-backed RunEventStore Implementation
+// ============================================================================
+// Provides:
+// - Durable event storage with crash recovery
+// - Efficient replay from any sequence number
+// - Tail functionality for UI streaming
+// - Concurrent-safe access
+
+package core
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// ErrDuplicateEvent is returned when an event's DedupeKey was already journaled for the run.
+var ErrDuplicateEvent = errors.New("duplicate event: dedupe key already journaled")
+
+// SQLiteRunEventStore implements RunEventStore with SQLite persistence
+type SQLiteRunEventStore struct {
+	db     *sql.DB
+	dbPath string
+	mu     sync.RWMutex
+
+	// Prepared statements for performance
+	stmtQuery           *sql.Stmt
+	stmtQueryByType     *sql.Stmt
+	stmtQueryByCorrel   *sql.Stmt
+	stmtGetLastSeq      *sql.Stmt
+	stmtGetLatestEvents *sql.Stmt
+}
+
+// SQLiteStoreConfig configures the SQLite store
+type SQLiteStoreConfig struct {
+	// Path to the SQLite database file
+	DBPath string
+
+	// WAL mode for better concurrent access (default: true)
+	WALMode bool
+
+	// Busy timeout in milliseconds (default: 5000)
+	BusyTimeoutMS int
+
+	// Sync mode: "OFF", "NORMAL", "FULL" (default: "NORMAL")
+	SyncMode string
+}
+
+// DefaultSQLiteStoreConfig returns sensible defaults
+func DefaultSQLiteStoreConfig(dbPath string) SQLiteStoreConfig {
+	return SQLiteStoreConfig{
+		DBPath:        dbPath,
+		WALMode:       true,
+		BusyTimeoutMS: 5000,
+		SyncMode:      "NORMAL",
+	}
+}
+
+// NewSQLiteRunEventStore creates a new SQLite-backed event store
+func NewSQLiteRunEventStore(config SQLiteStoreConfig) (*SQLiteRunEventStore, error) {
+	// Ensure directory exists
+	dir := filepath.Dir(config.DBPath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, fmt.Errorf("failed to create database directory: %w", err)
+	}
+
+	// Open database with modernc.org/sqlite driver
+	db, err := sql.Open("sqlite", config.DBPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open database: %w", err)
+	}
+
+	// Configure database
+	pragmas := []string{
+		fmt.Sprintf("PRAGMA busy_timeout = %d", config.BusyTimeoutMS),
+		fmt.Sprintf("PRAGMA synchronous = %s", config.SyncMode),
+	}
+	if config.WALMode {
+		pragmas = append(pragmas, "PRAGMA journal_mode = WAL")
+	}
+
+	for _, pragma := range pragmas {
+		if _, err := db.Exec(pragma); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("failed to set pragma %q: %w", pragma, err)
+		}
+	}
+
+	// Create schema
+	if err := createSchema(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to create schema: %w", err)
+	}
+
+	store := &SQLiteRunEventStore{
+		db:     db,
+		dbPath: config.DBPath,
+	}
+
+	// Prepare statements
+	if err := store.prepareStatements(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to prepare statements: %w", err)
+	}
+
+	return store, nil
+}
+
+// createSchema creates the database schema
+func createSchema(db *sql.DB) error {
+	schema := `
+		CREATE TABLE IF NOT EXISTS run_events (
+			run_id       TEXT NOT NULL,
+			seq          INTEGER NOT NULL,
+			ts           INTEGER NOT NULL,
+			type         TEXT NOT NULL,
+			payload_json TEXT NOT NULL,
+			agent_id     INTEGER,
+			correlation  INTEGER,
+			conversation INTEGER,
+			metadata_json TEXT,
+			PRIMARY KEY (run_id, seq)
+		);
+
+		CREATE INDEX IF NOT EXISTS idx_run_events_ts 
+			ON run_events(run_id, ts);
+
+		CREATE INDEX IF NOT EXISTS idx_run_events_type 
+			ON run_events(run_id, type);
+
+		CREATE INDEX IF NOT EXISTS idx_run_events_correlation 
+			ON run_events(correlation) WHERE correlation IS NOT NULL AND correlation != 0;
+
+		-- Track run metadata for quick lookups
+		CREATE TABLE IF NOT EXISTS runs (
+			run_id     TEXT PRIMARY KEY,
+			started_at INTEGER NOT NULL,
+			ended_at   INTEGER,
+			status     TEXT NOT NULL DEFAULT 'running',
+			last_seq   INTEGER NOT NULL DEFAULT 0
+		);
+
+		CREATE INDEX IF NOT EXISTS idx_runs_status 
+			ON runs(status);
+	`
+
+	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+
+	// Run migrations for existing databases
+	return migrateSchema(db)
+}
+
+// migrateSchema handles schema upgrades for existing databases
+func migrateSchema(db *sql.DB) error {
+	// Migration 1: Add thread_id column to runs table
+	_, err := db.Exec(`ALTER TABLE runs ADD COLUMN thread_id TEXT`)
+	if err != nil {
+		// Ignore error if column already exists (SQLite returns "duplicate column name")
+		errStr := err.Error()
+		if !stringContains(errStr, "duplicate column") && !stringContains(errStr, "already exists") {
+			return err
+		}
+	}
+
+	// Create index for thread_id (ignore if exists)
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_runs_thread ON runs(thread_id) WHERE thread_id IS NOT NULL`)
+
+	// ============================================================================
+	// Migration 2: 8-Hour Runtime Support (leases, progress, snapshots)
+	// ============================================================================
+
+	// Add lease and progress fields to runs table
+	migrations := []string{
+		`ALTER TABLE runs ADD COLUMN lease_owner TEXT`,
+		`ALTER TABLE runs ADD COLUMN lease_expires_at INTEGER`,
+		`ALTER TABLE runs ADD COLUMN last_heartbeat_at INTEGER`,
+		`ALTER TABLE runs ADD COLUMN current_step INTEGER DEFAULT 0`,
+		`ALTER TABLE runs ADD COLUMN max_steps INTEGER`,
+		`ALTER TABLE runs ADD COLUMN run_timeout_sec INTEGER`,
+		`ALTER TABLE runs ADD COLUMN waiting_reason TEXT`,
+		`ALTER TABLE runs ADD COLUMN last_error TEXT`,
+	}
+
+	for _, m := range migrations {
+		_, err := db.Exec(m)
+		if err != nil {
+			errStr := err.Error()
+			if !stringContains(errStr, "duplicate column") && !stringContains(errStr, "already exists") {
+				return err
+			}
+		}
+	}
+
+	// Create index for lease recovery queries
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_runs_lease ON runs(status, lease_expires_at)`)
+
+	// Add dedupe_key to run_events for idempotent replay
+	_, err = db.Exec(`ALTER TABLE run_events ADD COLUMN dedupe_key TEXT`)
+	if err != nil {
+		errStr := err.Error()
+		if !stringContains(errStr, "duplicate column") && !stringContains(errStr, "already exists") {
+			return err
+		}
+	}
+
+	// Unique index for dedupe (only where dedupe_key is set)
+	_, _ = db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_events_dedupe ON run_events(run_id, dedupe_key) WHERE dedupe_key IS NOT NULL`)
+
+	// Create snapshots table for checkpoint persistence
+	_, err = db.Exec(`
+		CREATE TABLE IF NOT EXISTS snapshots (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			run_id TEXT NOT NULL,
+			seq INTEGER NOT NULL,
+			created_at INTEGER NOT NULL,
+			schema_version INTEGER NOT NULL,
+			codec TEXT NOT NULL DEFAULT 'gzip+cowrie',
+			payload_blob BLOB NOT NULL,
+			size_bytes INTEGER NOT NULL,
+			UNIQUE(run_id, seq)
+		)
+	`)
+	if err != nil {
+		return fmt.Errorf("create snapshots table: %w", err)
+	}
+
+	// Index for snapshot lookup
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_snapshots_run ON snapshots(run_id, seq DESC)`)
+
+	return nil
+}
+
+// stringContains is a simple substring check to avoid import cycles
+func stringContains(s, substr string) bool {
+	for i := 0; i <= len(s)-len(substr); i++ {
+		if s[i:i+len(substr)] == substr {
+			return true
+		}
+	}
+	return false
+}
+
+// prepareStatements prepares SQL statements for reuse
+func (s *SQLiteRunEventStore) prepareStatements() error {
+	var err error
+
+	// Query events from sequence
+	s.stmtQuery, err = s.db.Prepare(`
+		SELECT run_id, seq, ts, type, payload_json, agent_id, correlation, conversation, metadata_json, dedupe_key
+		FROM run_events
+		WHERE run_id = ? AND seq >= ?
+		ORDER BY seq ASC
+		LIMIT ?
+	`)
+	if err != nil {
+		return fmt.Errorf("prepare query: %w", err)
+	}
+
+	// Query by type
+	s.stmtQueryByType, err = s.db.Prepare(`
+		SELECT run_id, seq, ts, type, payload_json, agent_id, correlation, conversation, metadata_json, dedupe_key
+		FROM run_events
+		WHERE run_id = ? AND type = ?
+		ORDER BY seq ASC
+	`)
+	if err != nil {
+		return fmt.Errorf("prepare query by type: %w", err)
+	}
+
+	// Query by correlation
+	s.stmtQueryByCorrel, err = s.db.Prepare(`
+		SELECT run_id, seq, ts, type, payload_json, agent_id, correlation, conversation, metadata_json, dedupe_key
+		FROM run_events
+		WHERE correlation = ?
+		ORDER BY seq ASC
+	`)
+	if err != nil {
+		return fmt.Errorf("prepare query by correlation: %w", err)
+	}
+
+	// Get last sequence number
+	s.stmtGetLastSeq, err = s.db.Prepare(`
+		SELECT COALESCE(MAX(seq), 0) FROM run_events WHERE run_id = ?
+	`)
+	if err != nil {
+		return fmt.Errorf("prepare get last seq: %w", err)
+	}
+
+	// Get latest events (for tail)
+	s.stmtGetLatestEvents, err = s.db.Prepare(`
+		SELECT run_id, seq, ts, type, payload_json, agent_id, correlation, conversation, metadata_json, dedupe_key
+		FROM run_events
+		WHERE run_id = ? AND seq > ?
+		ORDER BY seq ASC
+	`)
+	if err != nil {
+		return fmt.Errorf("prepare get latest events: %w", err)
+	}
+
+	return nil
+}
+
+// ============================================================================
+// RunEventStore Interface Implementation
+// ============================================================================
+
+// Append stores a new event
+func (s *SQLiteRunEventStore) Append(event *RunEvent) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	payloadJSON, err := json.Marshal(event.Payload)
+	if err != nil {
+		return fmt.Errorf("failed to marshal payload: %w", err)
+	}
+	var metadataJSON []byte
+	if event.Metadata != nil {
+		if metadataJSON, err = json.Marshal(event.Metadata); err != nil {
+			return fmt.Errorf("failed to marshal metadata: %w", err)
+		}
+	}
+	if event.Timestamp.IsZero() {
+		event.Timestamp = time.Now().UTC()
+	}
+	ts := event.Timestamp.UnixMilli()
+	var dedupe any
+	if event.DedupeKey != "" {
+		dedupe = event.DedupeKey
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// seq is assigned in SQL, inside the tx, so it survives restarts.
+	err = tx.QueryRow(`
+		INSERT INTO run_events (run_id, seq, ts, type, payload_json, agent_id, correlation, conversation, metadata_json, dedupe_key)
+		VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?), ?, ?, ?, ?, ?, ?, ?, ?)
+		RETURNING seq`,
+		string(event.RunID), string(event.RunID), ts, string(event.Type), string(payloadJSON),
+		event.AgentID, uint64(event.Correlation), uint64(event.Conversation), string(metadataJSON), dedupe,
+	).Scan(&event.SeqNum)
+	if err != nil {
+		if strings.Contains(err.Error(), "dedupe_key") {
+			return ErrDuplicateEvent
+		}
+		return fmt.Errorf("failed to insert event: %w", err)
+	}
+
+	switch event.Type {
+	case RunEventRunStarted:
+		var threadID any
+		if tid, ok := event.Metadata["thread_id"].(string); ok && tid != "" {
+			threadID = tid
+		}
+		_, err = tx.Exec(`INSERT OR REPLACE INTO runs (run_id, thread_id, started_at, status, last_seq) VALUES (?, ?, ?, 'running', ?)`,
+			string(event.RunID), threadID, ts, event.SeqNum)
+	case RunEventRunCompleted, RunEventRunFailed:
+		status := "completed"
+		if event.Type == RunEventRunFailed {
+			status = "failed"
+		}
+		_, err = tx.Exec(`UPDATE runs SET ended_at = ?, status = ?, last_seq = ? WHERE run_id = ?`, ts, status, event.SeqNum, string(event.RunID))
+	default:
+		_, err = tx.Exec(`UPDATE runs SET last_seq = ? WHERE run_id = ?`, event.SeqNum, string(event.RunID))
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Query retrieves events starting from a sequence number
+func (s *SQLiteRunEventStore) Query(runID RunID, fromSeq uint64, limit int) ([]*RunEvent, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if limit <= 0 {
+		limit = 1000
+	}
+
+	rows, err := s.stmtQuery.Query(string(runID), fromSeq, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query failed: %w", err)
+	}
+	defer rows.Close()
+
+	return s.scanEvents(rows)
+}
+
+// QueryByType retrieves events of a specific type
+func (s *SQLiteRunEventStore) QueryByType(runID RunID, eventType RunEventType) ([]*RunEvent, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rows, err := s.stmtQueryByType.Query(string(runID), string(eventType))
+	if err != nil {
+		return nil, fmt.Errorf("query by type failed: %w", err)
+	}
+	defer rows.Close()
+
+	return s.scanEvents(rows)
+}
+
+// QueryByCorrelation retrieves events by correlation ID
+func (s *SQLiteRunEventStore) QueryByCorrelation(correlation MsgID) ([]*RunEvent, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rows, err := s.stmtQueryByCorrel.Query(uint64(correlation))
+	if err != nil {
+		return nil, fmt.Errorf("query by correlation failed: %w", err)
+	}
+	defer rows.Close()
+
+	return s.scanEvents(rows)
+}
+
+// GetLastSeqNum returns the last sequence number for a run
+func (s *SQLiteRunEventStore) GetLastSeqNum(runID RunID) (uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var seq uint64
+	err := s.stmtGetLastSeq.QueryRow(string(runID)).Scan(&seq)
+	if err != nil {
+		return 0, fmt.Errorf("get last seq failed: %w", err)
+	}
+	return seq, nil
+}
+
+// Close closes the database connection
+func (s *SQLiteRunEventStore) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Close prepared statements
+	if s.stmtQuery != nil {
+		s.stmtQuery.Close()
+	}
+	if s.stmtQueryByType != nil {
+		s.stmtQueryByType.Close()
+	}
+	if s.stmtQueryByCorrel != nil {
+		s.stmtQueryByCorrel.Close()
+	}
+	if s.stmtGetLastSeq != nil {
+		s.stmtGetLastSeq.Close()
+	}
+	if s.stmtGetLatestEvents != nil {
+		s.stmtGetLatestEvents.Close()
+	}
+
+	return s.db.Close()
+}
+
+// ============================================================================
+// Extended Functionality: Tail, Replay, Run Management
+// ============================================================================
+
+// Tail returns new events since lastSeq (for streaming)
+func (s *SQLiteRunEventStore) Tail(runID RunID, lastSeq uint64) ([]*RunEvent, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rows, err := s.stmtGetLatestEvents.Query(string(runID), lastSeq)
+	if err != nil {
+		return nil, fmt.Errorf("tail query failed: %w", err)
+	}
+	defer rows.Close()
+
+	return s.scanEvents(rows)
+}
+
+// TailChannel returns a channel that streams new events (poll-based)
+func (s *SQLiteRunEventStore) TailChannel(ctx context.Context, runID RunID, fromSeq uint64, pollInterval time.Duration) <-chan *RunEvent {
+	ch := make(chan *RunEvent, 100)
+
+	go func() {
+		defer close(ch)
+
+		lastSeq := fromSeq
+		ticker := time.NewTicker(pollInterval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				events, err := s.Tail(runID, lastSeq)
+				if err != nil {
+					continue // Log and retry
+				}
+
+				for _, event := range events {
+					select {
+					case ch <- event:
+						lastSeq = event.SeqNum
+					case <-ctx.Done():
+						return
+					}
+				}
+
+				// Check if run is complete
+				if s.isRunComplete(runID) {
+					return
+				}
+			}
+		}
+	}()
+
+	return ch
+}
+
+// isRunComplete checks if a run has finished
+func (s *SQLiteRunEventStore) isRunComplete(runID RunID) bool {
+	var status string
+	err := s.db.QueryRow(`SELECT status FROM runs WHERE run_id = ?`, string(runID)).Scan(&status)
+	if err != nil {
+		return false
+	}
+	return status == "completed" || status == "failed"
+}
+
+// ReplayAll replays all events for a run
+func (s *SQLiteRunEventStore) ReplayAll(runID RunID) ([]*RunEvent, error) {
+	return s.Query(runID, 0, 0)
+}
+
+// GetRunStatus returns the current status of a run
+func (s *SQLiteRunEventStore) GetRunStatus(runID RunID) (string, error) {
+	var status string
+	err := s.db.QueryRow(`SELECT status FROM runs WHERE run_id = ?`, string(runID)).Scan(&status)
+	if err == sql.ErrNoRows {
+		return "", fmt.Errorf("run not found: %s", runID)
+	}
+	return status, err
+}
+
+// ListRuns returns runs matching the given status filter
+func (s *SQLiteRunEventStore) ListRuns(status string, limit int) ([]RunID, error) {
+	query := `SELECT run_id FROM runs`
+	args := []interface{}{}
+
+	if status != "" {
+		query += ` WHERE status = ?`
+		args = append(args, status)
+	}
+
+	query += ` ORDER BY started_at DESC`
+
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list runs failed: %w", err)
+	}
+	defer rows.Close()
+
+	var runIDs []RunID
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		runIDs = append(runIDs, RunID(id))
+	}
+
+	return runIDs, rows.Err()
+}
+
+// DeleteRun deletes all events for a run
+func (s *SQLiteRunEventStore) DeleteRun(runID RunID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`DELETE FROM run_events WHERE run_id = ?`, string(runID)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM runs WHERE run_id = ?`, string(runID)); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+// Vacuum runs VACUUM to reclaim space
+func (s *SQLiteRunEventStore) Vacuum() error {
+	_, err := s.db.Exec("VACUUM")
+	return err
+}
+
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+// scanEvents scans rows into RunEvent slice
+func (s *SQLiteRunEventStore) scanEvents(rows *sql.Rows) ([]*RunEvent, error) {
+	var events []*RunEvent
+
+	for rows.Next() {
+		var (
+			runID        string
+			seq          uint64
+			ts           int64
+			eventType    string
+			payloadJSON  string
+			agentID      sql.NullInt64
+			correlation  sql.NullInt64
+			conversation sql.NullInt64
+			metadataJSON sql.NullString
+			dedupeKey    sql.NullString
+		)
+
+		err := rows.Scan(
+			&runID, &seq, &ts, &eventType, &payloadJSON,
+			&agentID, &correlation, &conversation, &metadataJSON, &dedupeKey,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("scan failed: %w", err)
+		}
+
+		event := &RunEvent{
+			RunID:     RunID(runID),
+			SeqNum:    seq,
+			Timestamp: time.UnixMilli(ts),
+			Type:      RunEventType(eventType),
+		}
+
+		// Parse payload
+		if payloadJSON != "" {
+			var payload RunEventPayload
+			if err := json.Unmarshal([]byte(payloadJSON), &payload); err == nil {
+				event.Payload = &payload
+			}
+		}
+
+		// Optional fields
+		if agentID.Valid {
+			event.AgentID = AgentID(agentID.Int64)
+		}
+		if correlation.Valid {
+			event.Correlation = MsgID(correlation.Int64)
+		}
+		if conversation.Valid {
+			event.Conversation = ConvID(conversation.Int64)
+		}
+		if metadataJSON.Valid && metadataJSON.String != "" {
+			var metadata map[string]any
+			if err := json.Unmarshal([]byte(metadataJSON.String), &metadata); err == nil {
+				event.Metadata = metadata
+			}
+		}
+		if dedupeKey.Valid {
+			event.DedupeKey = dedupeKey.String
+		}
+
+		events = append(events, event)
+	}
+
+	return events, rows.Err()
+}
+
+// ============================================================================
+// Lease Management (8-Hour Runtime Support)
+// ============================================================================
+
+// RunStatus represents the state of a run
+type RunStatus string
+
+const (
+	RunStatusQueued           RunStatus = "queued"
+	RunStatusRunning          RunStatus = "running"
+	RunStatusPaused           RunStatus = "paused"
+	RunStatusPausedRequested  RunStatus = "paused_requested"
+	RunStatusAwaitingApproval RunStatus = "awaiting_approval"
+	RunStatusCompleted        RunStatus = "completed"
+	RunStatusFailed           RunStatus = "failed"
+	RunStatusTimedOut         RunStatus = "timed_out"
+	RunStatusStuck            RunStatus = "stuck"
+	RunStatusNeedsReview      RunStatus = "needs_review"
+)
+
+// RunInfo contains extended run information for recovery and monitoring
+type RunInfo struct {
+	RunID           RunID
+	ThreadID        string
+	Status          RunStatus
+	StartedAt       time.Time
+	EndedAt         *time.Time
+	LastSeq         uint64
+	LeaseOwner      string
+	LeaseExpiresAt  *time.Time
+	LastHeartbeatAt *time.Time
+	CurrentStep     int
+	MaxSteps        int
+	RunTimeoutSec   int
+	WaitingReason   string
+	LastError       string
+}
+
+// TryAcquireLease atomically acquires a lease for a run.
+// Returns true if the lease was acquired, false if already held by another worker.
+func (s *SQLiteRunEventStore) TryAcquireLease(ctx context.Context, runID RunID, owner string, duration time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now().Unix()
+	exp := time.Now().Add(duration).Unix()
+
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE runs
+		SET lease_owner = ?, lease_expires_at = ?, last_heartbeat_at = ?, status = 'running'
+		WHERE run_id = ?
+		  AND (lease_expires_at IS NULL OR lease_expires_at < ?)
+		  AND status IN ('queued', 'running', 'paused_requested', 'needs_review')
+	`, owner, exp, now, string(runID), now)
+	if err != nil {
+		return false, fmt.Errorf("acquire lease: %w", err)
+	}
+
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// ExtendLease extends the lease for a run (heartbeat).
+// Returns error if the lease is not held by this owner.
+func (s *SQLiteRunEventStore) ExtendLease(ctx context.Context, runID RunID, owner string, duration time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now().Unix()
+	exp := time.Now().Add(duration).Unix()
+
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE runs
+		SET lease_expires_at = ?, last_heartbeat_at = ?
+		WHERE run_id = ?
+		  AND lease_owner = ?
+		  AND status = 'running'
+	`, exp, now, string(runID), owner)
+	if err != nil {
+		return fmt.Errorf("extend lease: %w", err)
+	}
+
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return fmt.Errorf("lease not held by %s", owner)
+	}
+	return nil
+}
+
+// ReleaseLease releases the lease for a run.
+func (s *SQLiteRunEventStore) ReleaseLease(ctx context.Context, runID RunID, owner string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE runs
+		SET lease_owner = NULL, lease_expires_at = NULL
+		WHERE run_id = ?
+		  AND lease_owner = ?
+	`, string(runID), owner)
+	return err
+}
+
+// FindRecoverableRuns finds runs that need recovery:
+// - Status is 'running' but lease has expired
+// - Status is 'queued' (never started or interrupted before lease)
+// - Status is 'needs_review' with no active lease
+func (s *SQLiteRunEventStore) FindRecoverableRuns(ctx context.Context) ([]RunID, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	now := time.Now().Unix()
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT run_id FROM runs
+		WHERE (
+			-- Running but lease expired
+			(status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < ?))
+			-- Queued and waiting
+			OR status = 'queued'
+			-- Needs review but no active lease
+			OR (status = 'needs_review' AND (lease_expires_at IS NULL OR lease_expires_at < ?))
+		)
+		ORDER BY started_at ASC
+	`, now, now)
+	if err != nil {
+		return nil, fmt.Errorf("find recoverable runs: %w", err)
+	}
+	defer rows.Close()
+
+	var runIDs []RunID
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		runIDs = append(runIDs, RunID(id))
+	}
+
+	return runIDs, rows.Err()
+}
+
+// GetRunInfo retrieves extended run information
+func (s *SQLiteRunEventStore) GetRunInfo(ctx context.Context, runID RunID) (*RunInfo, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var (
+		info            RunInfo
+		threadID        sql.NullString
+		endedAt         sql.NullInt64
+		leaseOwner      sql.NullString
+		leaseExpiresAt  sql.NullInt64
+		lastHeartbeatAt sql.NullInt64
+		currentStep     sql.NullInt64
+		maxSteps        sql.NullInt64
+		runTimeoutSec   sql.NullInt64
+		waitingReason   sql.NullString
+		lastError       sql.NullString
+		startedAt       int64
+		status          string
+	)
+
+	err := s.db.QueryRowContext(ctx, `
+		SELECT run_id, thread_id, status, started_at, ended_at, last_seq,
+		       lease_owner, lease_expires_at, last_heartbeat_at,
+		       current_step, max_steps, run_timeout_sec, waiting_reason, last_error
+		FROM runs WHERE run_id = ?
+	`, string(runID)).Scan(
+		&info.RunID, &threadID, &status, &startedAt, &endedAt, &info.LastSeq,
+		&leaseOwner, &leaseExpiresAt, &lastHeartbeatAt,
+		&currentStep, &maxSteps, &runTimeoutSec, &waitingReason, &lastError,
+	)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("run not found: %s", runID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get run info: %w", err)
+	}
+
+	info.RunID = runID
+	info.Status = RunStatus(status)
+	info.StartedAt = time.Unix(startedAt/1000, (startedAt%1000)*1e6)
+
+	if threadID.Valid {
+		info.ThreadID = threadID.String
+	}
+	if endedAt.Valid {
+		t := time.Unix(endedAt.Int64/1000, (endedAt.Int64%1000)*1e6)
+		info.EndedAt = &t
+	}
+	if leaseOwner.Valid {
+		info.LeaseOwner = leaseOwner.String
+	}
+	if leaseExpiresAt.Valid {
+		t := time.Unix(leaseExpiresAt.Int64, 0)
+		info.LeaseExpiresAt = &t
+	}
+	if lastHeartbeatAt.Valid {
+		t := time.Unix(lastHeartbeatAt.Int64, 0)
+		info.LastHeartbeatAt = &t
+	}
+	if currentStep.Valid {
+		info.CurrentStep = int(currentStep.Int64)
+	}
+	if maxSteps.Valid {
+		info.MaxSteps = int(maxSteps.Int64)
+	}
+	if runTimeoutSec.Valid {
+		info.RunTimeoutSec = int(runTimeoutSec.Int64)
+	}
+	if waitingReason.Valid {
+		info.WaitingReason = waitingReason.String
+	}
+	if lastError.Valid {
+		info.LastError = lastError.String
+	}
+
+	return &info, nil
+}
+
+// UpdateRunProgress updates the current step and optionally status
+func (s *SQLiteRunEventStore) UpdateRunProgress(ctx context.Context, runID RunID, step int, status *RunStatus, waitingReason, lastError *string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	query := `UPDATE runs SET current_step = ?`
+	args := []interface{}{step}
+
+	if status != nil {
+		query += `, status = ?`
+		args = append(args, string(*status))
+	}
+	if waitingReason != nil {
+		query += `, waiting_reason = ?`
+		args = append(args, *waitingReason)
+	}
+	if lastError != nil {
+		query += `, last_error = ?`
+		args = append(args, *lastError)
+	}
+
+	query += ` WHERE run_id = ?`
+	args = append(args, string(runID))
+
+	_, err := s.db.ExecContext(ctx, query, args...)
+	return err
+}
+
+// SetRunStatus updates the run status
+func (s *SQLiteRunEventStore) SetRunStatus(ctx context.Context, runID RunID, status RunStatus, waitingReason, lastError string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE runs SET status = ?, waiting_reason = ?, last_error = ?
+		WHERE run_id = ?
+	`, string(status), waitingReason, lastError, string(runID))
+	return err
+}
+
+// ============================================================================
+// Snapshot Management (Checkpoint Persistence)
+// ============================================================================
+
+// SaveSnapshot stores a checkpoint snapshot
+func (s *SQLiteRunEventStore) SaveSnapshot(ctx context.Context, runID RunID, seq uint64, schemaVersion int, codec string, blob []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now().Unix()
+	size := len(blob)
+
+	_, err := s.db.ExecContext(ctx, `
+		INSERT OR REPLACE INTO snapshots (run_id, seq, created_at, schema_version, codec, payload_blob, size_bytes)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, string(runID), seq, now, schemaVersion, codec, blob, size)
+	if err != nil {
+		return fmt.Errorf("save snapshot: %w", err)
+	}
+
+	return nil
+}
+
+// LoadLatestSnapshot retrieves the most recent snapshot for a run
+func (s *SQLiteRunEventStore) LoadLatestSnapshot(ctx context.Context, runID RunID) (seq uint64, schemaVersion int, codec string, blob []byte, err error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	err = s.db.QueryRowContext(ctx, `
+		SELECT seq, schema_version, codec, payload_blob
+		FROM snapshots
+		WHERE run_id = ?
+		ORDER BY seq DESC
+		LIMIT 1
+	`, string(runID)).Scan(&seq, &schemaVersion, &codec, &blob)
+
+	if err == sql.ErrNoRows {
+		return 0, 0, "", nil, nil // No snapshot exists
+	}
+	if err != nil {
+		return 0, 0, "", nil, fmt.Errorf("load snapshot: %w", err)
+	}
+
+	return seq, schemaVersion, codec, blob, nil
+}
+
+// DeleteOldSnapshots removes snapshots older than the specified seq, keeping at least minKeep
+func (s *SQLiteRunEventStore) DeleteOldSnapshots(ctx context.Context, runID RunID, beforeSeq uint64, minKeep int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Keep the most recent minKeep snapshots
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM snapshots
+		WHERE run_id = ? AND seq < ? AND id NOT IN (
+			SELECT id FROM snapshots WHERE run_id = ? ORDER BY seq DESC LIMIT ?
+		)
+	`, string(runID), beforeSeq, string(runID), minKeep)
+	return err
+}
+
+// ============================================================================
+// Dedupe Key Support (Idempotent Replay)
+// ============================================================================
+
+// HasDedupeKey checks if a dedupe key already exists for a run
+func (s *SQLiteRunEventStore) HasDedupeKey(ctx context.Context, runID RunID, dedupeKey string) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM run_events
+		WHERE run_id = ? AND dedupe_key = ?
+	`, string(runID), dedupeKey).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// GetEventByDedupeKey retrieves an event by its dedupe key
+func (s *SQLiteRunEventStore) GetEventByDedupeKey(ctx context.Context, runID RunID, dedupeKey string) (*RunEvent, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT run_id, seq, ts, type, payload_json, agent_id, correlation, conversation, metadata_json, dedupe_key
+		FROM run_events
+		WHERE run_id = ? AND dedupe_key = ?
+	`, string(runID), dedupeKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	events, err := s.scanEvents(rows)
+	if err != nil {
+		return nil, err
+	}
+	if len(events) == 0 {
+		return nil, nil
+	}
+	return events[0], nil
+}
+
+// ============================================================================
+// Factory Functions
+// ============================================================================
+
+// NewSQLiteRunEventStoreDefault creates a store with default config
+func NewSQLiteRunEventStoreDefault(dbPath string) (*SQLiteRunEventStore, error) {
+	return NewSQLiteRunEventStore(DefaultSQLiteStoreConfig(dbPath))
+}
+
+// MustNewSQLiteRunEventStore panics on error (for tests)
+func MustNewSQLiteRunEventStore(dbPath string) *SQLiteRunEventStore {
+	store, err := NewSQLiteRunEventStoreDefault(dbPath)
+	if err != nil {
+		panic(err)
+	}
+	return store
+}
