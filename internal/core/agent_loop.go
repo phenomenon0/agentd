@@ -16,7 +16,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -210,11 +212,13 @@ func (a *AgentLoop) RunWithMessages(ctx context.Context, messages []ChatMessage,
 		TimeoutSec:    int(a.config.RunTimeout.Seconds()),
 		LLMBaseURL:    a.config.LLM.BaseURL,
 		LLMModel:      a.config.LLM.Model,
+		LLMProvider:   a.config.LLM.Provider,
 		ToolBridgeURL: a.config.ToolBridgeURL,
 	}
 	if err := a.runLog.StartRunWithThread(a.runID, threadID, runConfig); err != nil {
 		return nil, fmt.Errorf("failed to start run: %w", err)
 	}
+	a.emitPlacement("pinned")
 
 	acquired, err := a.store.TryAcquireLease(ctx, a.runID, a.workerID, 30*time.Second)
 	if err != nil {
@@ -263,7 +267,16 @@ func (a *AgentLoop) Resume(ctx context.Context, runID RunID, snap *Snapshot) (*R
 		a.messages = []ChatMessage{{Role: "system", Content: a.buildSystemPrompt()}, {Role: "user", Content: p.RunConfig.UserQuery}}
 	}
 	a.runLog.Emit(&RunEvent{RunID: runID, Type: RunEventRunResumed, Payload: &RunEventPayload{StepIndex: a.step}})
+	a.emitPlacement("resume")
 	return a.loop(ctx)
+}
+
+// emitPlacement journals which backend serves this run (surfaced to the deck as LLMResolved).
+// ponytail: pinned config only; fleet.Place() supplies these fields in M4.
+func (a *AgentLoop) emitPlacement(reason string) {
+	a.runLog.Emit(&RunEvent{RunID: a.runID, Type: RunEventPlacementDecided, Payload: &RunEventPayload{
+		Provider: cmp.Or(a.config.LLM.Provider, "openai-compatible"), Model: a.config.LLM.Model,
+		BaseURL: a.config.LLM.BaseURL, Reason: reason}})
 }
 
 // loop drives steps until the model stops, a limit hits, or ctx ends.
@@ -602,6 +615,7 @@ func (a *AgentLoop) requestApproval(ctx context.Context, toolCallID string, tool
 	req := &ApprovalRequest{
 		RunID:       a.runID,
 		RequestID:   uuid.New().String(),
+		ToolCallID:  toolCallID,
 		ToolName:    toolName,
 		ToolArgs:    args,
 		RiskLevel:   class.Risk,
@@ -619,6 +633,8 @@ func (a *AgentLoop) requestApproval(ctx context.Context, toolCallID string, tool
 			ToolCallID: toolCallID,
 			ToolName:   toolName,
 			Input:      args,
+			RequestID:  req.RequestID,
+			RiskLevel:  class.Risk.String(),
 		},
 	})
 
@@ -629,7 +645,7 @@ func (a *AgentLoop) requestApproval(ctx context.Context, toolCallID string, tool
 	}
 
 	// Log the confirmation result
-	a.runLog.EmitConfirmation(a.runID, AgentID(1), resp.Approved, resp.Reason)
+	a.runLog.EmitConfirmation(a.runID, AgentID(1), req.RequestID, resp.Approved, resp.Reason)
 
 	return resp.Approved, nil
 }
@@ -643,15 +659,64 @@ func (a *AgentLoop) executeTool(ctx context.Context, toolName string, args map[s
 	return t.Run(ctx, args)
 }
 
+// catalogTool is one entry of the deck's GET /api/tools/catalog.
+type catalogTool struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
+	Policy      struct {
+		Risk             string `json:"risk"` // read_only | low_write | medium_write | high_write | dangerous
+		RequiresApproval bool   `json:"requiresApproval"`
+	} `json:"policy"`
+}
+
+// fetchBridgeCatalog reads the deck's live tool catalog from the bridge's origin.
+// nil means the deck could not be reached; callers fall back to bridgeToolDefs().
+func fetchBridgeCatalog(bridgeURL string) []catalogTool {
+	u, err := url.Parse(bridgeURL)
+	if err != nil {
+		return nil
+	}
+	u.Path, u.RawQuery = "/api/tools/catalog", ""
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(u.String())
+	if err != nil {
+		log.Printf("bridge catalog %s unreachable, using built-in tool list: %v", u, err)
+		return nil
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Tools []catalogTool `json:"tools"`
+	}
+	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&out) != nil || len(out.Tools) == 0 {
+		log.Printf("bridge catalog %s: bad response (status %d), using built-in tool list", u, resp.StatusCode)
+		return nil
+	}
+	return out.Tools
+}
+
 // registerBridgeTools exposes Control-Deck tools when ToolBridgeURL is set.
+// Definitions come from the deck's live catalog so the model is offered every deck tool;
+// the frozen bridgeToolDefs() subset is only the fallback when the deck is unreachable.
 func (a *AgentLoop) registerBridgeTools() {
-	for _, d := range bridgeToolDefs() {
-		name := d.Function.Name
-		risk := RiskNetwork
-		if name == "execute_code" {
-			risk = RiskExec
+	tools := fetchBridgeCatalog(a.config.ToolBridgeURL)
+	if tools == nil {
+		for _, d := range bridgeToolDefs() {
+			ct := catalogTool{Name: d.Function.Name, Description: d.Function.Description, Parameters: d.Function.Parameters}
+			ct.Policy.RequiresApproval = ct.Name == "execute_code"
+			tools = append(tools, ct)
 		}
-		a.config.Tools.Add(Tool{Name: name, Description: d.Function.Description, Parameters: d.Function.Parameters, Risk: risk,
+	}
+	for _, ct := range tools {
+		name := ct.Name
+		// ponytail: risk mirrors the deck's own policy flags; finer mapping when agentd owns policy for non-deck tools.
+		risk := RiskNetwork // allowed in BUILD, denied in PLAN
+		switch {
+		case ct.Policy.RequiresApproval:
+			risk = RiskExec // confirmation card
+		case ct.Policy.Risk == "read_only":
+			risk = RiskRead
+		}
+		a.config.Tools.Add(Tool{Name: name, Description: ct.Description, Parameters: ct.Parameters, Risk: risk,
 			Run: func(ctx context.Context, args map[string]any) (string, error) {
 				return a.callToolBridge(ctx, name, args)
 			}})

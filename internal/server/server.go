@@ -17,12 +17,16 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -63,9 +67,13 @@ func DefaultServerConfig() ServerConfig {
 // Server
 // ============================================================================
 
+// Version is reported by GET /health (the deck shows it in the agent status pane).
+const Version = "0.1.0-m2"
+
 type Server struct {
 	config   ServerConfig
 	store    *core.SQLiteRunEventStore
+	runLog   *core.RunLog // server-side journal writes (RUN_CANCELLED)
 	broker   *core.ApprovalBroker
 	recovery *core.RecoveryService
 	workerID string
@@ -76,9 +84,10 @@ type Server struct {
 }
 
 type runState struct {
-	loop   *core.AgentLoop
-	cancel context.CancelFunc
-	done   chan struct{}
+	loop      *core.AgentLoop
+	cancel    context.CancelFunc
+	done      chan struct{}
+	cancelled atomic.Bool // set by POST /runs/{id}/cancel; distinguishes abort from SIGTERM (resumable)
 }
 
 func NewServer(config ServerConfig) (*Server, error) {
@@ -103,6 +112,7 @@ func NewServer(config ServerConfig) (*Server, error) {
 	s := &Server{
 		config:   config,
 		store:    store,
+		runLog:   core.NewRunLog(store),
 		broker:   core.NewApprovalBroker(),
 		recovery: recovery,
 		workerID: workerID,
@@ -153,6 +163,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleApprove(w, r)
 	case matchPath(r.URL.Path, "/runs/*/reject"):
 		s.handleReject(w, r)
+	case matchPath(r.URL.Path, "/runs/*/cancel"):
+		s.handleCancel(w, r)
 	case matchPath(r.URL.Path, "/runs/*"):
 		s.handleGetRun(w, r)
 	default:
@@ -206,8 +218,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]any{
-		"status": "ok",
-		"time":   time.Now().Format(time.RFC3339),
+		"status":  "ok",
+		"version": Version,
+		"time":    time.Now().Format(time.RFC3339),
 		"llm": map[string]string{
 			"base_url": s.config.LLMBaseURL,
 			"model":    s.config.LLMModel,
@@ -350,21 +363,57 @@ type LLMConfigOverride struct {
 	APIKey string `json:"api_key,omitempty"`
 }
 
-// ChatMessage represents a message in the conversation
-type ChatMessage struct {
-	Role    string `json:"role"` // "user", "assistant", "system", "tool"
-	Content string `json:"content"`
+// wireToolCall is the deck's flattened tool call (not OpenAI's {function:{…}} shape).
+type wireToolCall struct {
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments,omitempty"` // JSON string or object
 }
+
+// wireMessage is one deck history item (agent-ts ChatMessageWire).
+type wireMessage struct {
+	Role       string         `json:"role"` // "user", "assistant", "system", "tool"
+	Content    string         `json:"content"`
+	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string         `json:"tool_call_id,omitempty"`
+	Name       string         `json:"name,omitempty"`
+	IsError    bool           `json:"is_error,omitempty"` // informational; the tool message content already says so
+}
+
+func (m wireMessage) toCore() core.ChatMessage {
+	out := core.ChatMessage{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID, Name: m.Name}
+	for _, tc := range m.ToolCalls {
+		args := "{}"
+		if len(tc.Arguments) > 0 {
+			args = string(tc.Arguments)
+			var str string
+			if json.Unmarshal(tc.Arguments, &str) == nil { // already a JSON-encoded string
+				args = str
+			}
+		}
+		out.ToolCalls = append(out.ToolCalls, core.ToolCall{ID: tc.ID, Type: "function",
+			Function: core.FunctionCall{Name: tc.Name, Arguments: args}})
+	}
+	return out
+}
+
+var runIDRe = regexp.MustCompile(`^[A-Za-z0-9_.\-:]{1,128}$`)
 
 type StartRunRequest struct {
 	// Legacy: single query (used if Messages is empty)
 	Query string `json:"query,omitempty"`
 
 	// New: full conversation history
-	Messages []ChatMessage `json:"messages,omitempty"`
+	Messages []wireMessage `json:"messages,omitempty"`
 
 	// Thread ID for correlation (UI uses this to group runs)
 	ThreadID string `json:"thread_id,omitempty"`
+
+	// Client-chosen run id (deck links artifacts/approvals by it); echoed when valid, else minted
+	RunID string `json:"run_id,omitempty"`
+
+	// Replaces the whole default system prompt when set
+	SystemPrompt string `json:"system_prompt,omitempty"`
 
 	// Workspace and mode
 	WorkspaceRoot string `json:"workspace_root,omitempty"`
@@ -376,6 +425,9 @@ type StartRunRequest struct {
 
 	// Tool bridge URL for calling Control-Deck tools (image gen, etc.)
 	ToolBridgeURL string `json:"tool_bridge_url,omitempty"`
+
+	// Accepted for wire compatibility; not consumed (deck tools arrive via ToolBridgeURL; MCP client is v0.2)
+	MCPURL string `json:"mcp_url,omitempty"`
 }
 
 type StartRunResponse struct {
@@ -396,10 +448,7 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 	if len(req.Messages) > 0 {
 		// New format: use messages array
 		for _, m := range req.Messages {
-			messages = append(messages, core.ChatMessage{
-				Role:    m.Role,
-				Content: m.Content,
-			})
+			messages = append(messages, m.toCore())
 		}
 		// Extract last user message as the "query" for logging
 		for i := len(req.Messages) - 1; i >= 0; i-- {
@@ -416,6 +465,10 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		writeError(w, http.StatusBadRequest, "either 'query' or 'messages' is required")
+		return
+	}
+	if req.LLM != nil && (strings.TrimSpace(req.LLM.BaseURL) == "" || strings.TrimSpace(req.LLM.Model) == "") {
+		writeError(w, http.StatusBadRequest, "'llm' must be an object with non-empty 'base_url' and 'model' strings ('provider' string, 'api_key' string|null)")
 		return
 	}
 
@@ -437,8 +490,10 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 	llmBaseURL := s.config.LLMBaseURL
 	llmModel := s.config.LLMModel
 	llmAPIKey := ""
+	llmProvider := ""
 
 	if req.LLM != nil {
+		llmProvider = req.LLM.Provider
 		// Apply provider preset first (if specified)
 		if req.LLM.Provider != "" {
 			switch strings.ToLower(req.LLM.Provider) {
@@ -496,8 +551,9 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 
 	loop, err := s.newLoop(loopParams{
 		workspace: workspace, mode: core.ParseAgentMode(mode), maxSteps: maxSteps,
-		llm:           core.LLMClientConfig{BaseURL: llmBaseURL, Model: llmModel, APIKey: llmAPIKey, Timeout: 120 * time.Second},
+		llm:           core.LLMClientConfig{Provider: llmProvider, BaseURL: llmBaseURL, Model: llmModel, APIKey: llmAPIKey, Timeout: 120 * time.Second},
 		toolBridgeURL: req.ToolBridgeURL,
+		systemPrompt:  req.SystemPrompt,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to create agent: %v", err))
@@ -506,7 +562,10 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 
 	// Create run context
 	ctx, cancel := context.WithCancel(context.Background())
-	runID := uuid.New().String()
+	runID := req.RunID
+	if !runIDRe.MatchString(runID) {
+		runID = uuid.New().String()
+	}
 
 	state := &runState{
 		loop:   loop,
@@ -515,6 +574,12 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	if _, busy := s.runs[runID]; busy {
+		s.mu.Unlock()
+		cancel()
+		writeError(w, http.StatusConflict, "run already active")
+		return
+	}
 	s.runs[runID] = state
 	s.mu.Unlock()
 
@@ -529,9 +594,17 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 
 		// Use RunWithMessages for full conversation history
 		result, err := loop.RunWithMessages(ctx, messages, userQuery, core.RunID(runID), threadID)
-		if err != nil {
+		switch {
+		case err != nil && state.cancelled.Load() && errors.Is(err, context.Canceled):
+			// Terminal for the deck (one RunError{aborted}); other interruptions stay resumable.
+			if jerr := s.runLog.Emit(&core.RunEvent{RunID: core.RunID(runID), Type: core.RunEventRunCancelled,
+				Payload: &core.RunEventPayload{CancelReason: "aborted via POST /runs/{id}/cancel"}}); jerr != nil {
+				log.Printf("Run %s: journal RUN_CANCELLED failed: %v", runID, jerr)
+			}
+			log.Printf("Run %s cancelled", runID)
+		case err != nil:
 			log.Printf("Run %s failed: %v", runID, err)
-		} else {
+		default:
 			log.Printf("Run %s completed: success=%v, steps=%d", runID, result.Success, result.StepsUsed)
 		}
 	}()
@@ -802,13 +875,15 @@ func (s *Server) handleRunEventsPolling(w http.ResponseWriter, r *http.Request, 
 	// Get run status
 	status, _ := s.store.GetRunStatus(core.RunID(runID))
 
-	// Convert to AG-UI format
-	aguiEvents := make([]map[string]any, len(events))
+	// Convert to AG-UI format (journal-only events are skipped; last_seq still advances past them)
+	aguiEvents := make([]map[string]any, 0, len(events))
 	var lastSeq uint64
-	for i, event := range events {
-		aguiEvents[i] = mapToAGUI(event)
-		aguiEvents[i]["seq"] = event.SeqNum
+	for _, event := range events {
 		lastSeq = event.SeqNum
+		if agui := mapToAGUI(event); agui != nil {
+			agui["seq"] = event.SeqNum
+			aguiEvents = append(aguiEvents, agui)
+		}
 	}
 
 	// Determine if there are more events
@@ -854,8 +929,11 @@ func (s *Server) handleRunEventsSSE(w http.ResponseWriter, r *http.Request, runI
 				return
 			}
 
-			// Convert to AG-UI format
+			// Convert to AG-UI format; journal-only events never reach the stream
 			aguiEvent := mapToAGUI(event)
+			if aguiEvent == nil {
+				continue
+			}
 			aguiEvent["seq"] = event.SeqNum
 
 			data, _ := json.Marshal(aguiEvent)
@@ -865,7 +943,9 @@ func (s *Server) handleRunEventsSSE(w http.ResponseWriter, r *http.Request, runI
 	}
 }
 
-// mapToAGUI converts Agent-GO events to AG-UI event format
+// mapToAGUI converts a journal event to the AG-UI event the deck's chat mapper accepts
+// (control-deck app/api/chat/_lib/publish.ts). Returns nil for journal-only events: the deck
+// warns on every type it does not know, so only the whitelist below reaches the stream.
 func mapToAGUI(event *core.RunEvent) map[string]any {
 	base := map[string]any{
 		"threadId":      string(event.RunID),
@@ -873,141 +953,110 @@ func mapToAGUI(event *core.RunEvent) map[string]any {
 		"timestamp":     event.Timestamp.Format(time.RFC3339),
 		"schemaVersion": 2,
 	}
-
-	// Helper to get toolCallId - prefer payload.ToolCallID, fallback to correlation
-	getToolCallID := func(payload *core.RunEventPayload) string {
-		if payload != nil && payload.ToolCallID != "" {
-			return payload.ToolCallID
-		}
-		return fmt.Sprintf("step-%d", event.Correlation)
+	payload, _ := event.Payload.(*core.RunEventPayload)
+	if payload == nil {
+		payload = &core.RunEventPayload{}
 	}
+	toolCallID := payload.ToolCallID
+	if toolCallID == "" {
+		toolCallID = fmt.Sprintf("step-%d", event.Correlation)
+	}
+	jsonEnvelope := func(v any) map[string]any { return map[string]any{"format": "json", "data": v} }
 
 	switch event.Type {
 	case core.RunEventRunStarted:
 		base["type"] = "RunStarted"
-		if payload, ok := event.Payload.(*core.RunEventPayload); ok && payload.RunConfig != nil {
-			base["model"] = "agent-go"
-			base["input"] = map[string]any{
-				"format": "json",
-				"data":   payload.RunConfig.UserQuery,
-			}
+		base["model"] = "agentd"
+		if payload.RunConfig != nil {
+			base["input"] = jsonEnvelope(payload.RunConfig.UserQuery)
 		}
-
+	case core.RunEventPlacementDecided:
+		base["type"] = "LLMResolved"
+		base["provider"] = payload.Provider
+		base["modelId"] = payload.Model
+		base["local"] = isLocalURL(payload.BaseURL)
 	case core.RunEventRunCompleted:
 		base["type"] = "RunFinished"
-
+		base["inputTokens"] = payload.PromptTokens
+		base["outputTokens"] = payload.CompletionTokens
 	case core.RunEventRunFailed:
 		base["type"] = "RunError"
-		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
-			base["error"] = map[string]any{
-				"message": payload.Error,
-			}
-		}
-
+		base["error"] = map[string]any{"message": payload.Error}
+	case core.RunEventRunCancelled:
+		base["type"] = "RunError"
+		base["error"] = map[string]any{"message": "aborted"}
 	case core.RunEventToolCallStarted:
 		base["type"] = "ToolCallStart"
-		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
-			base["toolCallId"] = getToolCallID(payload)
-			base["toolName"] = payload.ToolName
-			// Include args in ToolCallStart for convenience (AG-UI also has separate ToolCallArgs)
-			base["args"] = map[string]any{
-				"format": "json",
-				"data":   payload.Input,
-			}
-		}
-
+		base["toolCallId"] = toolCallID
+		base["toolName"] = payload.ToolName
+		base["args"] = jsonEnvelope(payload.Input)
 	case core.RunEventToolCallCompleted:
 		base["type"] = "ToolCallResult"
-		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
-			base["toolCallId"] = getToolCallID(payload)
-			base["result"] = map[string]any{
-				"format": "json",
-				"data":   payload.Output,
-			}
-			base["success"] = true
-			base["durationMs"] = payload.DurationMs
-		}
-
+		base["toolCallId"] = toolCallID
+		base["toolName"] = payload.ToolName
+		base["success"] = true
+		base["durationMs"] = payload.DurationMs
+		base["result"] = jsonEnvelope(payload.Output)
 	case core.RunEventToolCallFailed:
 		base["type"] = "ToolCallResult"
-		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
-			base["toolCallId"] = getToolCallID(payload)
-			base["success"] = false
-			base["result"] = map[string]any{
-				"format": "json",
-				"data":   map[string]any{"error": payload.Output},
-			}
-		}
-
+		base["toolCallId"] = toolCallID
+		base["toolName"] = payload.ToolName
+		base["success"] = false
+		base["durationMs"] = payload.DurationMs
+		base["result"] = jsonEnvelope(map[string]any{"error": payload.Output})
 	case core.RunEventConfirmationRequested:
 		base["type"] = "InterruptRequested"
-		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
-			base["toolCallId"] = getToolCallID(payload)
-			base["toolName"] = payload.ToolName
-			base["args"] = map[string]any{
-				"format": "json",
-				"data":   payload.Input,
-			}
+		base["toolCallId"] = toolCallID
+		base["toolName"] = payload.ToolName
+		base["args"] = jsonEnvelope(payload.Input)
+		base["data"] = map[string]any{"kind": "approval", "approvalId": payload.RequestID,
+			"toolName": payload.ToolName, "riskLevel": payload.RiskLevel}
+	case core.RunEventConfirmationApproved, core.RunEventConfirmationDenied:
+		approved := event.Type == core.RunEventConfirmationApproved
+		decision := "denied"
+		if approved {
+			decision = "approved"
 		}
-
-	case core.RunEventConfirmationApproved:
 		base["type"] = "InterruptResolved"
-		base["approved"] = true
-
-	case core.RunEventConfirmationDenied:
-		base["type"] = "InterruptResolved"
-		base["approved"] = false
-
-	case core.RunEventStepStarted:
-		base["type"] = "StepStarted"
-		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
-			base["stepIndex"] = payload.StepIndex
-			base["description"] = payload.StepDescription
-		}
-
-	case core.RunEventStepCompleted:
-		base["type"] = "StepCompleted"
-		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
-			base["stepIndex"] = payload.StepIndex
-			base["description"] = payload.StepDescription
-		}
-
+		base["approved"] = approved
+		base["data"] = map[string]any{"kind": "approval", "approvalId": payload.RequestID,
+			"decision": decision, "reason": payload.Error}
 	case core.RunEventTextMessageStart:
 		base["type"] = "TextMessageStart"
-		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
-			base["messageId"] = payload.MessageID
-			base["role"] = payload.Role
-		}
-
+		base["messageId"] = payload.MessageID
+		base["role"] = cmp.Or(payload.Role, "assistant")
 	case core.RunEventTextMessageContent:
 		base["type"] = "TextMessageContent"
-		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
-			base["messageId"] = payload.MessageID
-			base["delta"] = payload.Delta
-		}
-
+		base["messageId"] = payload.MessageID
+		base["delta"] = payload.Delta
 	case core.RunEventTextMessageEnd:
 		base["type"] = "TextMessageEnd"
-		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
-			base["messageId"] = payload.MessageID
-		}
-
+		base["messageId"] = payload.MessageID
 	case core.RunEventArtifactCreated:
 		base["type"] = "ArtifactCreated"
-		if payload, ok := event.Payload.(*core.RunEventPayload); ok {
-			base["toolCallId"] = getToolCallID(payload)
-			base["artifactId"] = payload.ArtifactID
-			base["url"] = payload.URL
-			base["name"] = payload.Name
-			base["mimeType"] = payload.MimeType
-		}
-
+		base["artifactId"] = payload.ArtifactID
+		base["toolCallId"] = payload.ToolCallID
+		base["url"] = payload.URL
+		base["name"] = payload.Name
+		base["mimeType"] = payload.MimeType
 	default:
-		base["type"] = string(event.Type)
-		base["payload"] = event.Payload
+		return nil // STEP_*, LLM_CALL_*, RUN_RESUMED, CHECKPOINT_*, …: journal-only
 	}
-
 	return base
+}
+
+// isLocalURL reports whether an LLM base URL points at this machine or the LAN/tailnet.
+func isLocalURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast())
 }
 
 // ============================================================================
@@ -1028,15 +1077,10 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	json.NewDecoder(r.Body).Decode(&req)
 
-	requestID := req.RequestID
-	if requestID == "" {
-		// Get first pending request
-		pending := s.broker.GetPendingRequests(core.RunID(runID))
-		if len(pending) == 0 {
-			writeError(w, http.StatusNotFound, "no pending approval requests")
-			return
-		}
-		requestID = pending[0].RequestID
+	requestID, ok := s.resolveApproval(runID, req.RequestID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "no pending approval requests")
+		return
 	}
 
 	if err := s.broker.Approve(requestID); err != nil {
@@ -1061,14 +1105,10 @@ func (s *Server) handleReject(w http.ResponseWriter, r *http.Request) {
 	}
 	json.NewDecoder(r.Body).Decode(&req)
 
-	requestID := req.RequestID
-	if requestID == "" {
-		pending := s.broker.GetPendingRequests(core.RunID(runID))
-		if len(pending) == 0 {
-			writeError(w, http.StatusNotFound, "no pending approval requests")
-			return
-		}
-		requestID = pending[0].RequestID
+	requestID, ok := s.resolveApproval(runID, req.RequestID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "no pending approval requests")
+		return
 	}
 
 	if err := s.broker.Reject(requestID, req.Reason); err != nil {
@@ -1077,6 +1117,48 @@ func (s *Server) handleReject(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"rejected": true, "request_id": requestID})
+}
+
+// resolveApproval maps what the client sent (approval id, tool call id, or nothing) to a pending
+// request id for the run. The deck's chat mapper drops data.approvalId today, so the UI often
+// answers with the toolCallId or with no id at all; an unknown non-empty id is passed through
+// so the broker can report "approval not found".
+func (s *Server) resolveApproval(runID, id string) (string, bool) {
+	pending := s.broker.GetPendingRequests(core.RunID(runID))
+	for _, p := range pending {
+		if p.RequestID == id || (id != "" && p.ToolCallID == id) {
+			return p.RequestID, true
+		}
+	}
+	if id == "" {
+		if len(pending) == 0 {
+			return "", false
+		}
+		return pending[0].RequestID, true
+	}
+	return id, true
+}
+
+// handleCancel aborts an in-process run. The run goroutine journals RUN_CANCELLED once the loop
+// unwinds, which the stream surfaces as exactly one RunError{aborted} followed by event: done.
+// ponytail: only runs started by this process via POST /runs are cancellable; resumed runs 404.
+func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		writeError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	runID := extractRunID(r.URL.Path, "/runs/*/cancel")
+	s.mu.RLock()
+	state := s.runs[runID]
+	s.mu.RUnlock()
+	if state == nil {
+		writeError(w, http.StatusNotFound, "run not found")
+		return
+	}
+	state.cancelled.Store(true)
+	state.cancel()
+	writeJSON(w, http.StatusOK, map[string]any{"run_id": runID, "status": "cancelling",
+		"message": "Run will abort at next step boundary"})
 }
 
 // ============================================================================
@@ -1107,6 +1189,7 @@ type loopParams struct {
 	maxSteps      int
 	llm           core.LLMClientConfig
 	toolBridgeURL string
+	systemPrompt  string
 }
 
 // newLoop is the one place a loop is built: HTTP start, resume, and CLI all use it.
@@ -1122,6 +1205,7 @@ func (s *Server) newLoop(p loopParams) (*core.AgentLoop, error) {
 		MaxSteps:      p.maxSteps,
 		StepTimeout:   5 * time.Minute,
 		ToolBridgeURL: p.toolBridgeURL,
+		SystemPrompt:  p.systemPrompt,
 		Tools:         core.NewRegistry(tools.Builtins(ws)...),
 	}, s.store, s.broker)
 }
@@ -1141,7 +1225,7 @@ func (s *Server) resumeRun(ctx context.Context, runID core.RunID, snap *core.Sna
 	rc := p.RunConfig
 	loop, err := s.newLoop(loopParams{
 		workspace: cmp.Or(rc.WorkspaceRoot, s.config.WorkspaceRoot), mode: rc.Mode, maxSteps: cmp.Or(rc.MaxSteps, 50),
-		llm: core.LLMClientConfig{BaseURL: cmp.Or(rc.LLMBaseURL, s.config.LLMBaseURL),
+		llm: core.LLMClientConfig{Provider: rc.LLMProvider, BaseURL: cmp.Or(rc.LLMBaseURL, s.config.LLMBaseURL),
 			Model: cmp.Or(rc.LLMModel, s.config.LLMModel), Timeout: 120 * time.Second},
 		toolBridgeURL: rc.ToolBridgeURL,
 	})

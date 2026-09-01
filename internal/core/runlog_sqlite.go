@@ -369,10 +369,13 @@ func (s *SQLiteRunEventStore) Append(event *RunEvent) error {
 		}
 		_, err = tx.Exec(`INSERT OR REPLACE INTO runs (run_id, thread_id, started_at, status, last_seq) VALUES (?, ?, ?, 'running', ?)`,
 			string(event.RunID), threadID, ts, event.SeqNum)
-	case RunEventRunCompleted, RunEventRunFailed:
+	case RunEventRunCompleted, RunEventRunFailed, RunEventRunCancelled:
 		status := "completed"
-		if event.Type == RunEventRunFailed {
+		switch event.Type {
+		case RunEventRunFailed:
 			status = "failed"
+		case RunEventRunCancelled:
+			status = "cancelled"
 		}
 		_, err = tx.Exec(`UPDATE runs SET ended_at = ?, status = ?, last_seq = ? WHERE run_id = ?`, ts, status, event.SeqNum, string(event.RunID))
 	default:
@@ -502,6 +505,7 @@ func (s *SQLiteRunEventStore) TailChannel(ctx context.Context, runID RunID, from
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				done := s.isRunComplete(runID) // read before Tail: the terminal event is committed with the status
 				events, err := s.Tail(runID, lastSeq)
 				if err != nil {
 					continue // Log and retry
@@ -516,8 +520,7 @@ func (s *SQLiteRunEventStore) TailChannel(ctx context.Context, runID RunID, from
 					}
 				}
 
-				// Check if run is complete
-				if s.isRunComplete(runID) {
+				if done {
 					return
 				}
 			}
@@ -534,7 +537,7 @@ func (s *SQLiteRunEventStore) isRunComplete(runID RunID) bool {
 	if err != nil {
 		return false
 	}
-	return status == "completed" || status == "failed"
+	return status == "completed" || status == "failed" || status == "cancelled"
 }
 
 // ReplayAll replays all events for a run
@@ -700,6 +703,7 @@ const (
 	RunStatusAwaitingApproval RunStatus = "awaiting_approval"
 	RunStatusCompleted        RunStatus = "completed"
 	RunStatusFailed           RunStatus = "failed"
+	RunStatusCancelled        RunStatus = "cancelled"
 	RunStatusTimedOut         RunStatus = "timed_out"
 	RunStatusStuck            RunStatus = "stuck"
 	RunStatusNeedsReview      RunStatus = "needs_review"

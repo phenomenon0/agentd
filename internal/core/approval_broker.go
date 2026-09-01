@@ -20,6 +20,7 @@ import (
 type ApprovalRequest struct {
 	RunID       RunID         `json:"run_id"`
 	RequestID   string        `json:"request_id"`
+	ToolCallID  string        `json:"tool_call_id,omitempty"` // the deck may answer with this id instead of RequestID
 	ToolName    string        `json:"tool_name"`
 	ToolArgs    any           `json:"tool_args"`
 	RiskLevel   ToolRisk      `json:"risk_level"`

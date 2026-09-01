@@ -55,6 +55,7 @@ const (
 	RunEventLLMCallStarted   RunEventType = "LLM_CALL_STARTED"
 	RunEventLLMCallCompleted RunEventType = "LLM_CALL_COMPLETED"
 	RunEventLLMCallFailed    RunEventType = "LLM_CALL_FAILED"
+	RunEventPlacementDecided RunEventType = "PLACEMENT_DECIDED" // which backend/model serves the run (AG-UI LLMResolved)
 
 	// Text message events (AG-UI compatible)
 	RunEventTextMessageStart   RunEventType = "TEXT_MESSAGE_START"
@@ -125,6 +126,11 @@ type RunEventPayload struct {
 	TotalTokens      int          `json:"total_tokens,omitempty"`
 	Message          *ChatMessage `json:"message,omitempty"` // LLM_CALL_COMPLETED: the assistant turn, replayed on resume
 	FinishReason     string       `json:"finish_reason,omitempty"`
+	Provider         string       `json:"provider,omitempty"`   // PLACEMENT_DECIDED
+	BaseURL          string       `json:"base_url,omitempty"`   // PLACEMENT_DECIDED
+	Reason           string       `json:"reason,omitempty"`     // PLACEMENT_DECIDED: pinned | resume
+	RequestID        string       `json:"request_id,omitempty"` // CONFIRMATION_*: approval id the UI must send back
+	RiskLevel        string       `json:"risk_level,omitempty"` // CONFIRMATION_REQUESTED
 
 	// Mode events
 	OldMode  AgentMode      `json:"old_mode,omitempty"`
@@ -160,6 +166,7 @@ type RunConfig struct {
 	// Journaled so a resume can rebuild the same loop (api key is never persisted)
 	LLMBaseURL    string `json:"llm_base_url,omitempty"`
 	LLMModel      string `json:"llm_model,omitempty"`
+	LLMProvider   string `json:"llm_provider,omitempty"`
 	ToolBridgeURL string `json:"tool_bridge_url,omitempty"`
 }
 
@@ -253,6 +260,16 @@ func (rl *RunLog) StartRunWithThread(runID RunID, threadID string, config *RunCo
 func (rl *RunLog) EndRun(runID RunID, success bool, errorMsg string) error {
 	eventType := RunEventRunCompleted
 	payload := &RunEventPayload{}
+	// Usage is summed from the journal so it survives a resume (replayed steps make no new calls).
+	if calls, err := rl.store.QueryByType(runID, RunEventLLMCallCompleted); err == nil {
+		for _, ev := range calls {
+			if p, ok := ev.Payload.(*RunEventPayload); ok && p != nil {
+				payload.PromptTokens += p.PromptTokens
+				payload.CompletionTokens += p.CompletionTokens
+				payload.TotalTokens += p.TotalTokens
+			}
+		}
+	}
 
 	if !success {
 		eventType = RunEventRunFailed
@@ -397,7 +414,7 @@ func (rl *RunLog) EmitModeChange(runID RunID, agentID AgentID, oldMode, newMode 
 }
 
 // EmitConfirmation emits a confirmation event
-func (rl *RunLog) EmitConfirmation(runID RunID, agentID AgentID, approved bool, reason string) error {
+func (rl *RunLog) EmitConfirmation(runID RunID, agentID AgentID, requestID string, approved bool, reason string) error {
 	eventType := RunEventConfirmationApproved
 	if !approved {
 		eventType = RunEventConfirmationDenied
@@ -408,7 +425,8 @@ func (rl *RunLog) EmitConfirmation(runID RunID, agentID AgentID, approved bool, 
 		Type:    eventType,
 		AgentID: agentID,
 		Payload: &RunEventPayload{
-			Error: reason, // Reuse error field for reason
+			RequestID: requestID,
+			Error:     reason, // Reuse error field for reason
 		},
 	}
 	return rl.Emit(event)

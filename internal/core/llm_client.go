@@ -22,12 +22,13 @@ import (
 
 // LLMClientConfig configures the LLM client
 type LLMClientConfig struct {
-	BaseURL     string        `json:"base_url"`    // Base URL with /v1 suffix
-	APIKey      string        `json:"api_key"`     // API key (optional for local)
-	Model       string        `json:"model"`       // Model name
-	Temperature float64       `json:"temperature"` // Sampling temperature
-	MaxTokens   int           `json:"max_tokens"`  // Max completion tokens
-	Timeout     time.Duration `json:"timeout"`     // Request timeout
+	BaseURL     string        `json:"base_url"`           // Base URL with /v1 suffix
+	Provider    string        `json:"provider,omitempty"` // label only (deck LLMResolved); routing is by BaseURL
+	APIKey      string        `json:"api_key"`            // API key (optional for local)
+	Model       string        `json:"model"`              // Model name
+	Temperature float64       `json:"temperature"`        // Sampling temperature
+	MaxTokens   int           `json:"max_tokens"`         // Max completion tokens
+	Timeout     time.Duration `json:"timeout"`            // Request timeout
 }
 
 // DefaultLLMClientConfig returns config for local Ollama
@@ -380,7 +381,7 @@ func MakeToolDef(name, description string, parameters map[string]any) ToolDef {
 }
 
 // bridgeToolDefs are the Control-Deck tools reachable through ToolBridgeURL.
-// ponytail: hardcoded; M2 reads GET /api/tools/catalog instead.
+// Fallback only: registerBridgeTools reads the live GET /api/tools/catalog first.
 func bridgeToolDefs() []ToolDef {
 	return []ToolDef{
 		// === Bridge Tools (routed to Control-Deck) ===
