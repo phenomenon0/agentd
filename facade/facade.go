@@ -37,6 +37,10 @@ type (
 	Tool            = core.Tool
 	AgentMode       = core.AgentMode
 	ToolRisk        = core.ToolRisk
+	MsgID           = core.MsgID
+	AgentID         = core.AgentID
+	ConvID          = core.ConvID
+	ToolID          = core.ToolID
 
 	AgentLoop           = core.AgentLoop
 	AgentLoopConfig     = core.AgentLoopConfig
