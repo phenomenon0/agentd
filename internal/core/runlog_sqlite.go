@@ -331,6 +331,9 @@ func (s *SQLiteRunEventStore) Append(event *RunEvent) error {
 			return fmt.Errorf("failed to marshal metadata: %w", err)
 		}
 	}
+	// Secrets never reach disk: redact at the single write path (SSE tails this table too).
+	payloadJSON = redactJSON(payloadJSON)
+	metadataJSON = redactJSON(metadataJSON)
 	if event.Timestamp.IsZero() {
 		event.Timestamp = time.Now().UTC()
 	}

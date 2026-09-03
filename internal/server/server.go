@@ -41,13 +41,15 @@ import (
 // ============================================================================
 
 type ServerConfig struct {
-	Port          int    `json:"port"`
-	Host          string `json:"host"`
-	DBPath        string `json:"db_path"`
-	DefaultMode   string `json:"default_mode"`
-	LLMBaseURL    string `json:"llm_base_url"`
-	LLMModel      string `json:"llm_model"`
-	WorkspaceRoot string `json:"workspace_root"`
+	Port          int      `json:"port"`
+	Host          string   `json:"host"`
+	DBPath        string   `json:"db_path"`
+	DefaultMode   string   `json:"default_mode"`
+	LLMBaseURL    string   `json:"llm_base_url"`
+	LLMModel      string   `json:"llm_model"`
+	WorkspaceRoot string   `json:"workspace_root"`
+	Token         string   `json:"-"`            // AGENTD_TOKEN; empty = open (local default)
+	EgressAllow   []string `json:"egress_allow"` // extra hostnames; loopback + LLM host always allowed
 }
 
 func DefaultServerConfig() ServerConfig {
@@ -68,13 +70,12 @@ func DefaultServerConfig() ServerConfig {
 // ============================================================================
 
 // Version is reported by GET /health (the deck shows it in the agent status pane).
-const Version = "0.1.0-m2"
+const Version = "0.1.0-m3"
 
 type Server struct {
 	config   ServerConfig
 	store    *core.SQLiteRunEventStore
 	runLog   *core.RunLog // server-side journal writes (RUN_CANCELLED)
-	broker   *core.ApprovalBroker
 	recovery *core.RecoveryService
 	workerID string
 
@@ -109,11 +110,12 @@ func NewServer(config ServerConfig) (*Server, error) {
 	recoveryConfig.Tools = core.NewRegistry(tools.Builtins(nil)...) // names only; never runs a tool
 	recovery := core.NewRecoveryService(store, checkpoint, recoveryConfig)
 
+	core.InstallEgressGuard(append([]string{config.LLMBaseURL}, config.EgressAllow...)...)
+
 	s := &Server{
 		config:   config,
 		store:    store,
 		runLog:   core.NewRunLog(store),
-		broker:   core.NewApprovalBroker(),
 		recovery: recovery,
 		workerID: workerID,
 		runs:     make(map[string]*runState),
@@ -134,11 +136,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// CORS headers
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
 	if r.Method == "OPTIONS" {
 		w.WriteHeader(http.StatusOK)
 		return
+	}
+
+	// Opt-in bearer auth (the deck already sends Authorization when AGENT_TS_TOKEN/DECK_TOKEN is set).
+	if s.config.Token != "" && r.URL.Path != "/health" {
+		if r.Header.Get("Authorization") != "Bearer "+s.config.Token {
+			writeError(w, http.StatusUnauthorized, "invalid or missing bearer token")
+			return
+		}
 	}
 
 	// Route requests
@@ -226,7 +236,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			"model":    s.config.LLMModel,
 			"status":   llmStatus,
 		},
-		"broker": s.broker.Stats(),
+		"broker": s.brokerStats(),
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -602,6 +612,8 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 				log.Printf("Run %s: journal RUN_CANCELLED failed: %v", runID, jerr)
 			}
 			log.Printf("Run %s cancelled", runID)
+		case err != nil && errors.Is(err, core.ErrSuspended):
+			log.Printf("Run %s suspended awaiting approval", runID)
 		case err != nil:
 			log.Printf("Run %s failed: %v", runID, err)
 		default:
@@ -653,14 +665,16 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get pending approvals
-	pending := s.broker.GetPendingRequests(core.RunID(runID))
+	pendingApprovals := 0
+	if status == string(core.RunStatusAwaitingApproval) {
+		pendingApprovals = 1
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"run_id":            runID,
 		"status":            status,
 		"event_count":       len(events),
-		"pending_approvals": len(pending),
+		"pending_approvals": pendingApprovals,
 	})
 }
 
@@ -769,9 +783,6 @@ func (s *Server) handleGetRunStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get pending approvals
-	pending := s.broker.GetPendingRequests(core.RunID(runID))
-
 	// Format response with all runtime information
 	resp := map[string]any{
 		"run_id":          runID,
@@ -803,18 +814,17 @@ func (s *Server) handleGetRunStatus(w http.ResponseWriter, r *http.Request) {
 		resp["lease"] = leaseInfo
 	}
 
-	// Add pending approvals
-	if len(pending) > 0 {
-		pendingList := make([]map[string]any, len(pending))
-		for i, p := range pending {
-			pendingList[i] = map[string]any{
-				"request_id":  p.RequestID,
-				"tool_name":   p.ToolName,
-				"description": p.Description,
-				"risk_level":  p.RiskLevel.String(),
+	// Pending approval: a suspended run has exactly one, keyed by runs.waiting_reason.
+	if info.Status == core.RunStatusAwaitingApproval && info.WaitingReason != "" {
+		pa := map[string]any{"request_id": info.WaitingReason}
+		if ev := s.findApprovalRequest(core.RunID(runID), info.WaitingReason); ev != nil {
+			if pl, _ := ev.Payload.(*core.RunEventPayload); pl != nil {
+				pa["tool_name"] = pl.ToolName
+				pa["description"] = fmt.Sprintf("%s(%v)", pl.ToolName, pl.Input)
+				pa["risk_level"] = pl.RiskLevel
 			}
 		}
-		resp["pending_approvals"] = pendingList
+		resp["pending_approvals"] = []map[string]any{pa}
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -1077,14 +1087,14 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	json.NewDecoder(r.Body).Decode(&req)
 
-	requestID, ok := s.resolveApproval(runID, req.RequestID)
+	requestID, ok := s.resolveApproval(r.Context(), runID, req.RequestID)
 	if !ok {
 		writeError(w, http.StatusNotFound, "no pending approval requests")
 		return
 	}
 
-	if err := s.broker.Approve(requestID); err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
+	if err := s.decideApproval(r.Context(), core.RunID(runID), requestID, true, ""); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
@@ -1105,38 +1115,97 @@ func (s *Server) handleReject(w http.ResponseWriter, r *http.Request) {
 	}
 	json.NewDecoder(r.Body).Decode(&req)
 
-	requestID, ok := s.resolveApproval(runID, req.RequestID)
+	requestID, ok := s.resolveApproval(r.Context(), runID, req.RequestID)
 	if !ok {
 		writeError(w, http.StatusNotFound, "no pending approval requests")
 		return
 	}
 
-	if err := s.broker.Reject(requestID, req.Reason); err != nil {
-		writeError(w, http.StatusNotFound, err.Error())
+	if err := s.decideApproval(r.Context(), core.RunID(runID), requestID, false, req.Reason); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"rejected": true, "request_id": requestID})
 }
 
-// resolveApproval maps what the client sent (approval id, tool call id, or nothing) to a pending
-// request id for the run. The deck's chat mapper drops data.approvalId today, so the UI often
-// answers with the toolCallId or with no id at all; an unknown non-empty id is passed through
-// so the broker can report "approval not found".
-func (s *Server) resolveApproval(runID, id string) (string, bool) {
-	pending := s.broker.GetPendingRequests(core.RunID(runID))
-	for _, p := range pending {
-		if p.RequestID == id || (id != "" && p.ToolCallID == id) {
-			return p.RequestID, true
+// resolveApproval maps what the client sent (approval id, tool call id, or nothing) to the
+// suspended run's pending request id (runs.waiting_reason). The deck's chat mapper drops
+// data.approvalId today, so the UI often answers with the toolCallId or with no id at all.
+func (s *Server) resolveApproval(ctx context.Context, runID, id string) (string, bool) {
+	info, err := s.store.GetRunInfo(ctx, core.RunID(runID))
+	if err != nil || info.Status != core.RunStatusAwaitingApproval || info.WaitingReason == "" {
+		return "", false
+	}
+	requestID := info.WaitingReason
+	if id == "" || id == requestID {
+		return requestID, true
+	}
+	if ev := s.findApprovalRequest(core.RunID(runID), requestID); ev != nil {
+		if pl, _ := ev.Payload.(*core.RunEventPayload); pl != nil && pl.ToolCallID == id {
+			return requestID, true
 		}
 	}
-	if id == "" {
-		if len(pending) == 0 {
-			return "", false
+	return "", false
+}
+
+// findApprovalRequest returns the CONFIRMATION_REQUESTED event carrying requestID.
+func (s *Server) findApprovalRequest(runID core.RunID, requestID string) *core.RunEvent {
+	events, _ := s.store.QueryByType(runID, core.RunEventConfirmationRequested)
+	for _, ev := range events {
+		if pl, _ := ev.Payload.(*core.RunEventPayload); pl != nil && pl.RequestID == requestID {
+			return ev
 		}
-		return pending[0].RequestID, true
 	}
-	return id, true
+	return nil
+}
+
+// decideApproval journals the decision (idempotent via the approval:<request_id> dedupe key),
+// re-queues the run, and kicks recovery so the parked step resumes promptly.
+func (s *Server) decideApproval(ctx context.Context, runID core.RunID, requestID string, approved bool, reason string) error {
+	if err := s.journalDecision(ctx, runID, requestID, approved, reason); err != nil {
+		return err
+	}
+	// The suspending goroutine may still hold the lease for a moment; retry briefly.
+	// ponytail: 20x250ms poll; the 15 s recovery scan is the fallback if it never frees.
+	go func() {
+		for i := 0; i < 20; i++ {
+			err := s.recovery.RecoverNow(context.Background(), runID)
+			if err == nil || !errors.Is(err, core.ErrLeaseHeld) {
+				if err != nil {
+					log.Printf("Run %s: recover after approval: %v", runID, err)
+				}
+				return
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+	}()
+	return nil
+}
+
+// journalDecision records the approval decision (idempotent) and re-queues the run.
+func (s *Server) journalDecision(ctx context.Context, runID core.RunID, requestID string, approved bool, reason string) error {
+	evType := core.RunEventConfirmationApproved
+	if !approved {
+		evType = core.RunEventConfirmationDenied
+	}
+	err := s.runLog.Emit(&core.RunEvent{RunID: runID, Type: evType,
+		DedupeKey: core.ApprovalDedupeKey(requestID),
+		Payload:   &core.RunEventPayload{RequestID: requestID, Error: reason}})
+	if err != nil && !errors.Is(err, core.ErrDuplicateEvent) {
+		return err
+	}
+	return s.recovery.ResumeRunAfterApproval(ctx, runID)
+}
+
+// brokerStats keeps the /health "broker" shape from the broker era; data now comes from
+// the journal (runs parked awaiting approval) and the in-process run table.
+func (s *Server) brokerStats() map[string]any {
+	waiting, _ := s.store.ListRuns(string(core.RunStatusAwaitingApproval), 1000)
+	s.mu.RLock()
+	active := len(s.runs)
+	s.mu.RUnlock()
+	return map[string]any{"pending_requests": len(waiting), "active_runs": active}
 }
 
 // handleCancel aborts an in-process run. The run goroutine journals RUN_CANCELLED once the loop
@@ -1198,6 +1267,7 @@ func (s *Server) newLoop(p loopParams) (*core.AgentLoop, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create workspace: %w", err)
 	}
+	core.AllowEgress(p.llm.BaseURL, p.toolBridgeURL)
 	return core.NewAgentLoop(core.AgentLoopConfig{
 		WorkspaceRoot: p.workspace,
 		LLM:           p.llm,
@@ -1207,7 +1277,7 @@ func (s *Server) newLoop(p loopParams) (*core.AgentLoop, error) {
 		ToolBridgeURL: p.toolBridgeURL,
 		SystemPrompt:  p.systemPrompt,
 		Tools:         core.NewRegistry(tools.Builtins(ws)...),
-	}, s.store, s.broker)
+	}, s.store)
 }
 
 // resumeRun is the RecoveryService handler: rebuild the loop from the run's journaled
@@ -1269,6 +1339,19 @@ func (s *Server) ResumeRun(ctx context.Context, runID string, failInterrupted bo
 		}
 	}
 	return err
+}
+
+// DecideRun approves/rejects a run's pending approval from the CLI and continues it in-process.
+func (s *Server) DecideRun(ctx context.Context, runID string, approved bool, reason string, out io.Writer) error {
+	requestID, ok := s.resolveApproval(ctx, runID, "")
+	if !ok {
+		return fmt.Errorf("run %s has no pending approval", runID)
+	}
+	if err := s.journalDecision(ctx, core.RunID(runID), requestID, approved, reason); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "request %s %s\n", requestID, map[bool]string{true: "approved", false: "rejected"}[approved])
+	return s.ResumeRun(ctx, runID, false, out)
 }
 
 // PrintRuns lists recent runs, newest first.

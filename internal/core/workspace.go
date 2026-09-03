@@ -194,6 +194,30 @@ func (ws *Workspace) safePath(path string) (string, error) {
 		return "", fmt.Errorf("path escapes workspace: %s", path)
 	}
 
+	// Deny/allow lists run on the requested path BEFORE the not-yet-existing
+	// early return below — otherwise creating a new .env bypasses the jail.
+	relPath, _ := filepath.Rel(ws.Root, absPath)
+	for _, pattern := range ws.Denylist {
+		if match, _ := filepath.Match(pattern, relPath); match {
+			return "", fmt.Errorf("path is denied: %s", path)
+		}
+		if match, _ := filepath.Match(pattern, filepath.Base(relPath)); match {
+			return "", fmt.Errorf("path is denied: %s", path)
+		}
+	}
+	if len(ws.Allowlist) > 0 {
+		allowed := false
+		for _, pattern := range ws.Allowlist {
+			if match, _ := filepath.Match(pattern, relPath); match {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return "", fmt.Errorf("path not in allowlist: %s", path)
+		}
+	}
+
 	// SECURITY: Walk the path component by component, checking symlinks at each level
 	// This catches symlink escapes that EvalSymlinks on the parent might miss
 	if err := ws.validatePathComponents(absPath, realRoot); err != nil {
@@ -219,31 +243,6 @@ func (ws *Workspace) safePath(path string) (string, error) {
 	// Final containment check after full symlink resolution
 	if !isPathUnder(realPath, realRoot) {
 		return "", fmt.Errorf("path escapes workspace after symlink resolution: %s -> %s", path, realPath)
-	}
-
-	// Check denylist
-	relPath, _ := filepath.Rel(ws.Root, absPath)
-	for _, pattern := range ws.Denylist {
-		if match, _ := filepath.Match(pattern, relPath); match {
-			return "", fmt.Errorf("path is denied: %s", path)
-		}
-		if match, _ := filepath.Match(pattern, filepath.Base(relPath)); match {
-			return "", fmt.Errorf("path is denied: %s", path)
-		}
-	}
-
-	// Check allowlist (if set)
-	if len(ws.Allowlist) > 0 {
-		allowed := false
-		for _, pattern := range ws.Allowlist {
-			if match, _ := filepath.Match(pattern, relPath); match {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			return "", fmt.Errorf("path not in allowlist: %s", path)
-		}
 	}
 
 	return absPath, nil

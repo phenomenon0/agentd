@@ -40,7 +40,7 @@ func newTestLoop(t *testing.T, store *SQLiteRunEventStore, llmURL string, tool T
 		WorkspaceRoot: t.TempDir(), Mode: ModeAuto, MaxSteps: 5, StepTimeout: 10 * time.Second,
 		LLM:   LLMClientConfig{BaseURL: llmURL, Model: "fake", Timeout: 10 * time.Second},
 		Tools: NewRegistry(tool),
-	}, store, nil)
+	}, store)
 	if err != nil {
 		t.Fatal(err)
 	}

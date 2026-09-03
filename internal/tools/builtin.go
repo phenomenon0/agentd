@@ -3,8 +3,10 @@ package tools
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
+	"sync"
 
 	"github.com/phenomenon0/agentd/internal/core"
 )
@@ -203,12 +205,33 @@ func bash(ctx context.Context, ws *core.Workspace, a map[string]any) (string, er
 	}
 	cmd := exec.CommandContext(ctx, "bash", "-c", command)
 	cmd.Dir = ws.Root
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("command failed: %w\nOutput: %s", err, out)
+	// Scrubbed env + no-network user namespace: the subprocess half of egress deny-by-default.
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + ws.Root, "LANG=C.UTF-8"}
+	enforced := nsSupported()
+	if enforced {
+		if err := applyNamespaces(cmd, false); err != nil {
+			return "", fmt.Errorf("namespace setup failed: %w", err)
+		}
 	}
-	return string(out), nil
+	out, err := cmd.CombinedOutput()
+	suffix := ""
+	if !enforced {
+		suffix = "\n[egress_enforced:false]" // fail loud: userns unavailable, network not cut
+	}
+	if err != nil {
+		return "", fmt.Errorf("command failed: %w\nOutput: %s%s", err, out, suffix)
+	}
+	return string(out) + suffix, nil
 }
+
+// nsSupported probes once whether no-network user namespaces actually work on this host.
+var nsSupported = sync.OnceValue(func() bool {
+	probe := exec.Command("true")
+	if err := applyNamespaces(probe, false); err != nil {
+		return false
+	}
+	return probe.Run() == nil
+})
 
 func fetchURL(ctx context.Context, a map[string]any) (string, error) {
 	url, err := arg(a, "url")

@@ -1,0 +1,79 @@
+package core
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Egress deny-by-default. Every outbound HTTP client in this module resolves to
+// http.DefaultTransport (http.DefaultClient, or &http.Client{Timeout} with nil Transport),
+// so one DialContext guard covers LLM calls, fetch_url, web search, and the tool bridge.
+// Loopback is always allowed; anything else needs its hostname on the allowlist.
+// ponytail: process-global guard; per-run allowlists if runs ever need different policies.
+
+var (
+	egressMu    sync.Mutex
+	egressAllow = map[string]bool{}
+	egressOnce  sync.Once
+)
+
+// InstallEgressGuard installs the DialContext check (once) and allows the given hostnames.
+func InstallEgressGuard(hosts ...string) {
+	AllowEgress(hosts...)
+	egressOnce.Do(func() {
+		t, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			panic("egress guard: http.DefaultTransport is not *http.Transport")
+		}
+		base := t.DialContext
+		if base == nil {
+			base = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		}
+		t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				host = addr
+			}
+			if egressAllowed(host) {
+				return base(ctx, network, addr)
+			}
+			return nil, fmt.Errorf("egress denied: host %q not in allowlist", host)
+		}
+	})
+}
+
+// AllowEgress adds hostnames to the allowlist. Accepts bare hosts or full URLs.
+func AllowEgress(hosts ...string) {
+	egressMu.Lock()
+	defer egressMu.Unlock()
+	for _, h := range hosts {
+		if h = strings.TrimSpace(h); h == "" {
+			continue
+		}
+		if strings.Contains(h, "://") {
+			if u, err := url.Parse(h); err == nil && u.Hostname() != "" {
+				h = u.Hostname()
+			}
+		}
+		egressAllow[strings.ToLower(h)] = true
+	}
+}
+
+func egressAllowed(host string) bool {
+	h := strings.ToLower(host)
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	egressMu.Lock()
+	defer egressMu.Unlock()
+	return egressAllow[h]
+}

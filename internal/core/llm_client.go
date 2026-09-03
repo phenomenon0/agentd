@@ -65,8 +65,8 @@ func NewLLMClient(config LLMClientConfig) *LLMClient {
 
 // ChatMessage represents a message in the conversation
 type ChatMessage struct {
-	Role             string     `json:"role"` // system, user, assistant, tool
-	Content          string     `json:"content,omitempty"`
+	Role             string     `json:"role"`                        // system, user, assistant, tool
+	Content          string     `json:"content"`                     // always present: LM Studio 400s on assistant tool_calls messages without it
 	ReasoningContent string     `json:"reasoning_content,omitempty"` // thinking models (llama-server --reasoning-format); journaled, round-tripped
 	Name             string     `json:"name,omitempty"`              // For tool messages
 	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`        // For assistant messages

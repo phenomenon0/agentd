@@ -14,6 +14,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -110,7 +111,6 @@ type AgentLoop struct {
 	config AgentLoopConfig
 	llm    *LLMClient
 	policy *PolicyEngine
-	broker *ApprovalBroker
 	store  *SQLiteRunEventStore
 	runLog *RunLog
 
@@ -119,16 +119,16 @@ type AgentLoop struct {
 	workerID   string
 
 	// Runtime state
-	runID    RunID
-	messages []ChatMessage
-	step     int
+	runID       RunID
+	messages    []ChatMessage
+	step        int
+	stepMsgBase int // len(messages) before the current step's assistant msg; suspend snapshots roll back to it
 }
 
 // NewAgentLoop creates a new agent loop
 func NewAgentLoop(
 	config AgentLoopConfig,
 	store *SQLiteRunEventStore,
-	broker *ApprovalBroker,
 ) (*AgentLoop, error) {
 	// Create LLM client
 	llm := NewLLMClient(config.LLM)
@@ -155,7 +155,6 @@ func NewAgentLoop(
 		config:     config,
 		llm:        llm,
 		policy:     policy,
-		broker:     broker,
 		store:      store,
 		runLog:     runLog,
 		checkpoint: checkpoint,
@@ -355,6 +354,7 @@ func (a *AgentLoop) loop(ctx context.Context) (*RunResult, error) {
 			result.Error = fmt.Sprintf("LLM error: %v", err)
 			return result, err
 		}
+		a.stepMsgBase = len(a.messages)
 		a.messages = append(a.messages, msg)
 
 		if finishReason == "stop" && len(msg.ToolCalls) == 0 {
@@ -374,6 +374,12 @@ func (a *AgentLoop) loop(ctx context.Context) (*RunResult, error) {
 			result.ToolsCalled++
 			toolResult, err := a.executeToolCall(stepCtx, toolCall)
 			if err != nil {
+				if errors.Is(err, ErrSuspended) {
+					stepCancel()
+					interrupted = true
+					result.Error = "awaiting approval"
+					return result, err
+				}
 				if runCtx.Err() == context.Canceled {
 					break
 				}
@@ -522,34 +528,36 @@ func (a *AgentLoop) executeToolCall(ctx context.Context, toolCall ToolCall) (str
 		}
 	}
 
-	// =========================================================================
-	// Phase 1: Emit ToolPlanned (with dedupe_key)
-	// =========================================================================
-	a.runLog.EmitToolCallWithID(a.runID, MsgID(a.step), AgentID(1), ToolID(0), toolCallID, toolName, args, true)
-
 	startTime := time.Now()
+	started := func() {
+		a.runLog.EmitToolCallWithID(a.runID, MsgID(a.step), AgentID(1), ToolID(0), toolCallID, toolName, args, true)
+	}
 
 	// Check policy
 	decision := a.policy.Evaluate(a.config.Mode, toolName, args)
 
 	if !decision.Allow {
+		started()
 		a.emitToolResultWithDedupe(toolCallID, toolName, dedupeKey,
 			map[string]any{"error": decision.Reason}, time.Since(startTime), true)
 		return "", fmt.Errorf("denied by policy: %s", decision.Reason)
 	}
 
 	if decision.NeedsConfirm {
-		// Request approval
-		approved, err := a.requestApproval(ctx, toolCallID, toolName, args)
+		approved, reason, err := a.requestApproval(ctx, toolCallID, toolName, args)
 		if err != nil {
-			return "", fmt.Errorf("approval failed: %w", err)
+			return "", err // ErrSuspended: the run parks until POST /approve|reject
 		}
 		if !approved {
+			started()
 			a.emitToolResultWithDedupe(toolCallID, toolName, dedupeKey,
-				map[string]any{"error": "rejected by user"}, time.Since(startTime), true)
-			return "", fmt.Errorf("rejected by user")
+				map[string]any{"error": "rejected by user: " + reason}, time.Since(startTime), true)
+			return "", fmt.Errorf("rejected by user: %s", reason)
 		}
 	}
+	// TOOL_CALL_STARTED is journaled here, after the gate, so a call parked on approval
+	// is not an "interrupted tool" for recovery.
+	started()
 
 	// =========================================================================
 	// Phase 2: Execute the tool
@@ -592,62 +600,42 @@ func (a *AgentLoop) emitToolResultWithDedupe(toolCallID, toolName, dedupeKey str
 	a.runLog.Emit(&RunEvent{RunID: a.runID, Type: typ, Correlation: MsgID(a.step), AgentID: 1, DedupeKey: dedupeKey, Payload: payload})
 }
 
-// requestApproval requests user approval for a tool call
-func (a *AgentLoop) requestApproval(ctx context.Context, toolCallID string, toolName string, args map[string]any) (bool, error) {
-	if a.broker == nil {
-		// No broker, auto-approve in BUILD mode
-		if a.config.Mode == ModeBuild {
-			return true, nil
+// ErrSuspended: the run parked on a durable approval; the caller must not end the run.
+var ErrSuspended = errors.New("run suspended awaiting approval")
+
+func ApprovalDedupeKey(requestID string) string { return "approval:" + requestID }
+
+// requestApproval is the durable HITL gate. First pass: journal CONFIRMATION_REQUESTED,
+// set status awaiting_approval and return ErrSuspended (the goroutine exits, lease is
+// released). POST /approve|reject journals the decision and queues the run; the replay
+// of this step lands here again and reads the decision instead of asking twice.
+func (a *AgentLoop) requestApproval(ctx context.Context, toolCallID string, toolName string, args map[string]any) (approved bool, reason string, err error) {
+	reqKey := "approval-req:" + toolDedupeKey(a.step, toolCallID)
+	var requestID string
+	if ev, _ := a.store.GetEventByDedupeKey(ctx, a.runID, reqKey); ev != nil {
+		requestID = ev.Payload.(*RunEventPayload).RequestID
+		if d, _ := a.store.GetEventByDedupeKey(ctx, a.runID, ApprovalDedupeKey(requestID)); d != nil {
+			return d.Type == RunEventConfirmationApproved, d.Payload.(*RunEventPayload).Error, nil
 		}
-		return false, fmt.Errorf("no approval broker configured")
+	} else {
+		requestID = uuid.New().String()
+		class := a.policy.GetClassification(toolName)
+		if err := a.runLog.Emit(&RunEvent{RunID: a.runID, Type: RunEventConfirmationRequested, Correlation: MsgID(a.step), AgentID: 1, DedupeKey: reqKey,
+			Payload: &RunEventPayload{ToolCallID: toolCallID, ToolName: toolName, Input: args, RequestID: requestID, RiskLevel: class.Risk.String()}}); err != nil {
+			return false, "", err
+		}
 	}
-
-	// Get file path if applicable
-	filePath := ""
-	if path, ok := args["path"].(string); ok {
-		filePath = path
+	// Snapshot the pre-step state: Resume treats Step as "steps completed", so the replayed
+	// step re-runs from the journal (llm:<step> + tool dedupe keys) and lands back here with
+	// the same request id, where the decision event is now waiting.
+	savedStep, savedMsgs := a.step, a.messages
+	a.step, a.messages = a.step-1, a.messages[:a.stepMsgBase]
+	a.checkpointIfNeeded(ctx, true)
+	a.step, a.messages = savedStep, savedMsgs
+	if err := a.store.SetRunStatus(ctx, a.runID, RunStatusAwaitingApproval, requestID, ""); err != nil {
+		return false, "", err
 	}
-
-	// Get tool classification for risk level
-	class := a.policy.GetClassification(toolName)
-
-	// Create approval request
-	req := &ApprovalRequest{
-		RunID:       a.runID,
-		RequestID:   uuid.New().String(),
-		ToolCallID:  toolCallID,
-		ToolName:    toolName,
-		ToolArgs:    args,
-		RiskLevel:   class.Risk,
-		Description: class.Description,
-		FilePath:    filePath,
-		CreatedAt:   time.Now(),
-		Timeout:     5 * time.Minute,
-	}
-
-	// Emit confirmation requested event with tool call ID for AG-UI
-	a.runLog.Emit(&RunEvent{
-		RunID: a.runID,
-		Type:  RunEventConfirmationRequested,
-		Payload: &RunEventPayload{
-			ToolCallID: toolCallID,
-			ToolName:   toolName,
-			Input:      args,
-			RequestID:  req.RequestID,
-			RiskLevel:  class.Risk.String(),
-		},
-	})
-
-	// Block waiting for approval
-	resp, err := a.broker.RequestApproval(ctx, req)
-	if err != nil {
-		return false, err
-	}
-
-	// Log the confirmation result
-	a.runLog.EmitConfirmation(a.runID, AgentID(1), req.RequestID, resp.Approved, resp.Reason)
-
-	return resp.Approved, nil
+	return false, "", ErrSuspended
 }
 
 // executeTool dispatches through the run's tool registry

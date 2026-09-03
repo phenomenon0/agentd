@@ -123,6 +123,10 @@ func main() {
 	if ws := os.Getenv("AGENTGO_WORKSPACE"); ws != "" {
 		config.WorkspaceRoot = ws
 	}
+	if allow := os.Getenv("AGENTD_EGRESS_ALLOW"); allow != "" {
+		config.EgressAllow = strings.Split(allow, ",")
+	}
+	config.Token = os.Getenv("AGENTD_TOKEN")
 
 	// Resolve workspace path
 	if config.WorkspaceRoot == "." {
@@ -180,11 +184,18 @@ func main() {
 		if err != nil {
 			log.Fatalf("resume: %v", err)
 		}
+	case "approve", "reject":
+		if len(args) == 0 {
+			log.Fatal("usage: agentd approve|reject <run_id> [reason]")
+		}
+		if err := s.DecideRun(ctx, args[0], cmd == "approve", strings.Join(args[1:], " "), os.Stdout); err != nil {
+			log.Fatalf("%s: %v", cmd, err)
+		}
 	case "runs":
 		if err := s.PrintRuns(os.Stdout); err != nil {
 			log.Fatal(err)
 		}
 	default:
-		log.Fatalf("unknown command %q (serve|run|resume|runs)", cmd)
+		log.Fatalf("unknown command %q (serve|run|resume|approve|reject|runs)", cmd)
 	}
 }
