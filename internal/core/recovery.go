@@ -264,6 +264,20 @@ func (rs *RecoveryService) FailInterruptedTools(ctx context.Context, runID RunID
 }
 
 func (rs *RecoveryService) recoverRun(ctx context.Context, runID RunID) error {
+	// Refuse before the lease, not after: recovery resumes agentd's own loop
+	// from its own snapshot, and there is no loop to resume for a tape another
+	// harness wrote. Without this the attempt fails deep inside onRunReady and
+	// the failure is written back as SetRunStatus(failed) below -- inventing an
+	// outcome for a run agentd never drove, on the two columns (status,
+	// last_error) the cross-harness corpus is graded on. The sweep already
+	// filters these out (FindRecoverableRuns); this guard is what protects the
+	// explicit callers -- resume, approve, reject -- where one mistyped run id
+	// would otherwise poison a row permanently.
+	if info, err := rs.store.GetRunInfo(ctx, runID); err == nil && info != nil &&
+		info.Harness != "" && info.Harness != "agentd" {
+		return fmt.Errorf("run %s was recorded by harness %q, not driven by agentd: there is no agentd loop to resume", runID, info.Harness)
+	}
+
 	// Try to acquire lease
 	acquired, err := rs.store.TryAcquireLease(ctx, runID, rs.config.WorkerID, rs.config.LeaseDuration)
 	if err != nil {

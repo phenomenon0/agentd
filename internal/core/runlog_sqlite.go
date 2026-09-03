@@ -284,6 +284,42 @@ func migrateSchema(db *sql.DB) error {
 		return fmt.Errorf("create run_secrets table: %w", err)
 	}
 
+	// ============================================================================
+	// Migration 4: Cross-harness grading (task identity + which harness ran it)
+	// ============================================================================
+	// task_id is sha256(canonical JSON of the task spec), computed by the CALLER
+	// and stored opaquely: agentd never learns how the fingerprint is made, which
+	// is what keeps it from having to import fabric (where the canonicaliser and
+	// its stability test already live). harness names who drove the loop --
+	// "agentd" for its own runs, "hermes"/"claude-code"/"omp" for a foreign tape
+	// posted to POST /runs/{id}/events.
+	//
+	// Together they are the entire grading primitive: one task run by several
+	// harnesses is a GROUP BY (task_id, harness). Nothing here dedupes or skips
+	// work because a fingerprint matched -- identity is for grouping and lookup.
+	for _, m := range []string{
+		`ALTER TABLE runs ADD COLUMN task_id TEXT`,
+		`ALTER TABLE runs ADD COLUMN harness TEXT`,
+	} {
+		if _, err := db.Exec(m); err != nil {
+			errStr := err.Error()
+			if !stringContains(errStr, "duplicate column") && !stringContains(errStr, "already exists") {
+				return err
+			}
+		}
+	}
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_runs_task ON runs(task_id, harness) WHERE task_id IS NOT NULL`)
+
+	return nil
+}
+
+// metaString pulls an optional string out of event metadata as a SQL-friendly
+// any: nil when absent or empty, so COALESCE in an upsert keeps the stored
+// value instead of overwriting it with "".
+func metaString(m map[string]any, key string) any {
+	if v, ok := m[key].(string); ok && v != "" {
+		return v
+	}
 	return nil
 }
 
@@ -409,14 +445,36 @@ func (s *SQLiteRunEventStore) Append(event *RunEvent) error {
 		return fmt.Errorf("failed to insert event: %w", err)
 	}
 
+	// The runs row is created by whichever event arrives first, not only by
+	// RUN_STARTED. A foreign harness posting its tape to POST /runs/{id}/events
+	// need not open with RUN_STARTED, and every branch below except that one is
+	// an UPDATE -- so without this the run would exist in run_events and be
+	// invisible to ListRuns, GetRunInfo and every reader built on the runs table.
+	//
+	// task_id and harness ride in metadata alongside thread_id rather than in
+	// the payload: they describe the run, not the event, and any event of the
+	// run may carry them. COALESCE means the first event to name them wins and
+	// a later silent event cannot erase them.
+	if _, err := tx.Exec(`
+		INSERT INTO runs (run_id, started_at, status, last_seq, task_id, harness)
+		VALUES (?, ?, 'running', ?, ?, ?)
+		ON CONFLICT(run_id) DO UPDATE SET
+			task_id = COALESCE(excluded.task_id, task_id),
+			harness = COALESCE(excluded.harness, harness)`,
+		string(event.RunID), ts, event.SeqNum,
+		metaString(event.Metadata, "task_id"), metaString(event.Metadata, "harness"),
+	); err != nil {
+		return err
+	}
+
 	switch event.Type {
 	case RunEventRunStarted:
-		var threadID any
-		if tid, ok := event.Metadata["thread_id"].(string); ok && tid != "" {
-			threadID = tid
-		}
-		_, err = tx.Exec(`INSERT OR REPLACE INTO runs (run_id, thread_id, started_at, status, last_seq) VALUES (?, ?, ?, 'running', ?)`,
-			string(event.RunID), threadID, ts, event.SeqNum)
+		// UPDATE, not the INSERT OR REPLACE this used to be: REPLACE deletes the
+		// row and re-inserts it, so a second RUN_STARTED silently nulled every
+		// column it did not name -- lease, current_step, max_steps, last_error.
+		_, err = tx.Exec(`UPDATE runs SET thread_id = COALESCE(?, thread_id),
+			started_at = ?, status = 'running', last_seq = ? WHERE run_id = ?`,
+			metaString(event.Metadata, "thread_id"), ts, event.SeqNum, string(event.RunID))
 	case RunEventRunCompleted, RunEventRunFailed, RunEventRunCancelled:
 		status := "completed"
 		switch event.Type {
@@ -425,7 +483,26 @@ func (s *SQLiteRunEventStore) Append(event *RunEvent) error {
 		case RunEventRunCancelled:
 			status = "cancelled"
 		}
-		_, err = tx.Exec(`UPDATE runs SET ended_at = ?, status = ?, last_seq = ? WHERE run_id = ?`, ts, status, event.SeqNum, string(event.RunID))
+		// Why the run ended, in the one indexed column that answers it. Until
+		// now only the recovery path wrote last_error, so a run that died
+		// in-process left it NULL and its reason lived only inside the terminal
+		// event's payload -- which is why "which runs failed, and why" was not
+		// a question this journal could answer without a scan.
+		//
+		// The reason is read back out of the REDACTED payloadJSON rather than
+		// off event.Payload: redaction rewrites the marshaled bytes, not the
+		// struct, so the struct field would put an unredacted "401 for key
+		// sk-..." into a column the HTTP layer serves. RUN_CANCELLED reuses
+		// Payload.Error for its reason, so a cancelled run explains itself in
+		// the same column. COALESCE keeps a reason the recovery path already
+		// recorded when the terminal event carries none.
+		var reason struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(payloadJSON, &reason) // payloadJSON is our own Marshal output; no reason is not an error
+		_, err = tx.Exec(`UPDATE runs SET ended_at = ?, status = ?, last_seq = ?,
+			last_error = COALESCE(NULLIF(?, ''), last_error) WHERE run_id = ?`,
+			ts, status, event.SeqNum, reason.Error, string(event.RunID))
 	default:
 		_, err = tx.Exec(`UPDATE runs SET last_seq = ? WHERE run_id = ?`, event.SeqNum, string(event.RunID))
 	}
@@ -520,7 +597,7 @@ func (s *SQLiteRunEventStore) Close() error {
 }
 
 // ============================================================================
-// Extended Functionality: Tail, Replay, Run Management
+// Extended Functionality: Tail, Run Management
 // ============================================================================
 
 // Tail returns new events since lastSeq (for streaming)
@@ -603,10 +680,13 @@ func (s *SQLiteRunEventStore) GetRunStatus(runID RunID) (string, error) {
 	return status, err
 }
 
-// ListRuns returns runs matching the given status filter
-func (s *SQLiteRunEventStore) ListRuns(status string, limit int) ([]RunID, error) {
-	query := `SELECT run_id FROM runs`
-	args := []interface{}{}
+// ListRuns returns whole run rows matching the status filter, newest first.
+// It hands back *RunInfo rather than ids because every caller needed the row
+// anyway and re-queried it one run at a time -- N+1 round trips to render one
+// listing, and a listing that showed only what a second query could afford.
+func (s *SQLiteRunEventStore) ListRuns(status string, limit int) ([]*RunInfo, error) {
+	query := `SELECT ` + runInfoColumns + ` FROM runs`
+	args := []any{}
 
 	if status != "" {
 		query += ` WHERE status = ?`
@@ -626,16 +706,16 @@ func (s *SQLiteRunEventStore) ListRuns(status string, limit int) ([]RunID, error
 	}
 	defer rows.Close()
 
-	var runIDs []RunID
+	var infos []*RunInfo
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
+		info, err := scanRunInfo(rows)
+		if err != nil {
+			return nil, fmt.Errorf("list runs: %w", err)
 		}
-		runIDs = append(runIDs, RunID(id))
+		infos = append(infos, info)
 	}
 
-	return runIDs, rows.Err()
+	return infos, rows.Err()
 }
 
 // DeleteRun deletes all events for a run
@@ -702,8 +782,11 @@ func (s *SQLiteRunEventStore) scanEvents(rows *sql.Rows) ([]*RunEvent, error) {
 			Type:      RunEventType(eventType),
 		}
 
-		// Parse payload
+		// Parse payload. The typed struct is what every existing reader
+		// asserts on, so it stays; RawPayload keeps the bytes the struct has
+		// no field for (see RunEvent.RawPayload).
 		if payloadJSON != "" {
+			event.RawPayload = json.RawMessage(payloadJSON)
 			var payload RunEventPayload
 			if err := json.Unmarshal([]byte(payloadJSON), &payload); err == nil {
 				event.Payload = &payload
@@ -773,6 +856,8 @@ type RunInfo struct {
 	RunTimeoutSec   int
 	WaitingReason   string
 	LastError       string
+	TaskID          string // sha256 of the task spec, computed by the caller (migration 4)
+	Harness         string // who drove the loop: agentd, hermes, claude-code, omp
 }
 
 // TryAcquireLease atomically acquires a lease for a run.
@@ -844,6 +929,16 @@ func (s *SQLiteRunEventStore) ReleaseLease(ctx context.Context, runID RunID, own
 // - Status is 'running' but lease has expired
 // - Status is 'queued' (never started or interrupted before lease)
 // - Status is 'needs_review' with no active lease
+//
+// A run whose harness is not agentd is never a candidate. Recovery resumes a
+// run by replaying agentd's own loop from its snapshot; there is no loop to
+// resume for a tape another harness wrote, and resumeRun rejects one for
+// lacking a RUN_STARTED event -- which recoverRun then records as a *failed*
+// run with a fabricated last_error. That is worse than doing nothing: status
+// and last_error are the columns the whole cross-harness corpus is graded on,
+// so a sweep that cannot possibly help must not be allowed to write to them.
+// Foreign rows sit at 'running' until their own harness posts an outcome,
+// which is an honest "still open", not an invented failure.
 func (s *SQLiteRunEventStore) FindRecoverableRuns(ctx context.Context) ([]RunID, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -852,7 +947,8 @@ func (s *SQLiteRunEventStore) FindRecoverableRuns(ctx context.Context) ([]RunID,
 
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT run_id FROM runs
-		WHERE (
+		WHERE (harness IS NULL OR harness IN ('', 'agentd'))
+		  AND (
 			-- Running but lease expired
 			(status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < ?))
 			-- Queued and waiting
@@ -877,11 +973,19 @@ func (s *SQLiteRunEventStore) FindRecoverableRuns(ctx context.Context) ([]RunID,
 	return runIDs, rows.Err()
 }
 
-// GetRunInfo retrieves extended run information
-func (s *SQLiteRunEventStore) GetRunInfo(ctx context.Context, runID RunID) (*RunInfo, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+// runInfoColumns is the one column list behind every runs-row read. It and
+// scanRunInfo are a pair: the SELECT order and the Scan order must match, so
+// they live adjacent and are never written twice.
+const runInfoColumns = `run_id, thread_id, status, started_at, ended_at, last_seq,
+		lease_owner, lease_expires_at, last_heartbeat_at,
+		current_step, max_steps, run_timeout_sec, waiting_reason, last_error,
+		task_id, harness`
 
+// scanRunInfo decodes one runs row selected with runInfoColumns. *sql.Row and
+// *sql.Rows both satisfy the parameter, so the single-row and list paths share
+// one decoder: a column added to one read cannot silently skip the other.
+// The error is returned unwrapped so callers can still test sql.ErrNoRows.
+func scanRunInfo(sc interface{ Scan(...any) error }) (*RunInfo, error) {
 	var (
 		info            RunInfo
 		threadID        sql.NullString
@@ -894,28 +998,21 @@ func (s *SQLiteRunEventStore) GetRunInfo(ctx context.Context, runID RunID) (*Run
 		runTimeoutSec   sql.NullInt64
 		waitingReason   sql.NullString
 		lastError       sql.NullString
+		taskID          sql.NullString
+		harness         sql.NullString
 		startedAt       int64
 		status          string
 	)
 
-	err := s.db.QueryRowContext(ctx, `
-		SELECT run_id, thread_id, status, started_at, ended_at, last_seq,
-		       lease_owner, lease_expires_at, last_heartbeat_at,
-		       current_step, max_steps, run_timeout_sec, waiting_reason, last_error
-		FROM runs WHERE run_id = ?
-	`, string(runID)).Scan(
+	if err := sc.Scan(
 		&info.RunID, &threadID, &status, &startedAt, &endedAt, &info.LastSeq,
 		&leaseOwner, &leaseExpiresAt, &lastHeartbeatAt,
 		&currentStep, &maxSteps, &runTimeoutSec, &waitingReason, &lastError,
-	)
-	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("run not found: %s", runID)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("get run info: %w", err)
+		&taskID, &harness,
+	); err != nil {
+		return nil, err
 	}
 
-	info.RunID = runID
 	info.Status = RunStatus(status)
 	info.StartedAt = time.Unix(startedAt/1000, (startedAt%1000)*1e6)
 
@@ -952,8 +1049,30 @@ func (s *SQLiteRunEventStore) GetRunInfo(ctx context.Context, runID RunID) (*Run
 	if lastError.Valid {
 		info.LastError = lastError.String
 	}
+	if taskID.Valid {
+		info.TaskID = taskID.String
+	}
+	if harness.Valid {
+		info.Harness = harness.String
+	}
 
 	return &info, nil
+}
+
+// GetRunInfo retrieves extended run information
+func (s *SQLiteRunEventStore) GetRunInfo(ctx context.Context, runID RunID) (*RunInfo, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	info, err := scanRunInfo(s.db.QueryRowContext(ctx,
+		`SELECT `+runInfoColumns+` FROM runs WHERE run_id = ?`, string(runID)))
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("run not found: %s", runID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get run info: %w", err)
+	}
+	return info, nil
 }
 
 // UpdateRunProgress updates the current step and optionally status

@@ -24,6 +24,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -656,20 +658,37 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	status := r.URL.Query().Get("status")
+	// The cap is the point of the parameter: a caller grouping the corpus by
+	// (task_id, harness) needs more than a screenful, and one that asks for
+	// everything should still not be able to ask this process for an unbounded
+	// scan of someone else's journal.
 	limit := 50
+	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 {
+		limit = min(n, 5000)
+	}
 
-	runIDs, err := s.store.ListRuns(status, limit)
+	infos, err := s.store.ListRuns(status, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	runs := make([]map[string]any, len(runIDs))
-	for i, id := range runIDs {
-		status, _ := s.store.GetRunStatus(id)
+	// One query, whole rows. This used to be a status lookup per row, which
+	// meant the listing could afford to show only the status; a caller asking
+	// "which runs failed, and why" had to fetch every run individually.
+	runs := make([]map[string]any, len(infos))
+	for i, info := range infos {
 		runs[i] = map[string]any{
-			"run_id": string(id),
-			"status": status,
+			"run_id":       string(info.RunID),
+			"status":       string(info.Status),
+			"started_at":   info.StartedAt.UnixMilli(),
+			"current_step": info.CurrentStep,
+			"last_error":   info.LastError,
+			// The two columns that make the listing groupable. They were on
+			// the row all along and only this projection hid them, which made
+			// the grading query reachable from SQL but not from the API.
+			"task_id": info.TaskID,
+			"harness": info.Harness,
 		}
 	}
 
@@ -683,28 +702,26 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	status, err := s.store.GetRunStatus(core.RunID(runID))
+	info, err := s.store.GetRunInfo(r.Context(), core.RunID(runID))
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 
-	events, err := s.store.Query(core.RunID(runID), 0, 1000)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
 	pendingApprovals := 0
-	if status == string(core.RunStatusAwaitingApproval) {
+	if info.Status == core.RunStatusAwaitingApproval {
 		pendingApprovals = 1
 	}
 
+	// event_count is runs.last_seq, not len(Query(...)). Query caps at 1000
+	// rows, so the old count silently stopped being a count exactly when a run
+	// got long enough for the number to matter.
 	writeJSON(w, http.StatusOK, map[string]any{
 		"run_id":            runID,
-		"status":            status,
-		"event_count":       len(events),
+		"status":            string(info.Status),
+		"event_count":       info.LastSeq,
 		"pending_approvals": pendingApprovals,
+		"last_error":        info.LastError,
 	})
 }
 
@@ -871,6 +888,11 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.Method == "POST" {
+		s.handleAppendEvents(w, r, runID)
+		return
+	}
+
 	// Get starting sequence
 	afterSeq := uint64(0)
 	if seqStr := r.URL.Query().Get("after_seq"); seqStr != "" {
@@ -900,6 +922,157 @@ func (s *Server) handleRunEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleRunEventsPolling returns events as JSON for incremental polling
+// Limits on a foreign batch. Both are trust-boundary caps, not tuning: the body
+// arrives from a harness agentd does not run, and an unbounded batch is an
+// unbounded transaction in someone else's journal.
+const (
+	maxForeignBatchBytes  = 4 << 20 // 4 MiB
+	maxForeignBatchEvents = 500
+)
+
+// harnessNamePattern keeps harness a groupable label rather than free text: it
+// is a GROUP BY key, and a key that can be "Claude Code" and "claude-code" and
+// "claude_code" splits one harness into three rows nobody can compare.
+var harnessNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+
+// handleAppendEvents is the foreign-tape door: a harness agentd does not drive
+// -- Hermes, Claude Code, OMP -- posts its own run here, so one journal holds
+// every harness's work and "the same task, run by each of them" becomes a
+// GROUP BY (task_id, harness) instead of three incomparable log formats.
+//
+// agentd deliberately does not try to CONSTRAIN those harnesses. Its egress
+// hull works by mutating http.DefaultTransport, which reaches Go code in this
+// process and nothing else; a subprocess harness was never inside it and
+// cannot be put inside it without OS-level containment that Hermes already
+// ships. So agentd takes the tape and leaves containment where it lives.
+//
+// The one thing this endpoint refuses is writing into a run agentd itself
+// drives. The journal is not inert: resolveApproval reads it back to decide
+// whether a tool was approved, so an unguarded append is a way to post
+// CONFIRMATION_APPROVED into a live run and retroactively approve a tool a
+// human denied. Foreign tapes get foreign runs.
+func (s *Server) handleAppendEvents(w http.ResponseWriter, r *http.Request, runID string) {
+	var req struct {
+		Harness string `json:"harness"`
+		TaskID  string `json:"task_id"`
+		Events  []struct {
+			Type string `json:"type"`
+			// Verbatim, not decoded into core.RunEventPayload. Decoding through
+			// the typed struct loses every field agentd has no name for -- a
+			// Claude Code hook's permission_decision, cwd, hook_event_name --
+			// silently, which is the opposite of what a tape is for. Worse, it
+			// INVENTS: PolicyDecision is a value struct, so a round trip stamps
+			// {"decision":{"Allow":false}} onto a foreign event no policy ever
+			// judged, and the corpus records a denial that never happened.
+			//
+			// Stored raw, the read path still decodes the fields it knows (the
+			// histogram and `agentd show` are unaffected) and the fields it does
+			// not know survive on disk for whoever comes looking.
+			Payload   json.RawMessage `json:"payload"`
+			Metadata  map[string]any  `json:"metadata"`
+			DedupeKey string          `json:"dedupe_key"`
+			TS        int64           `json:"ts"` // unix ms; 0 = now
+		} `json:"events"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxForeignBatchBytes)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("bad request body: %v (expected {\"harness\":..., \"task_id\":..., \"events\":[{\"type\":...}]})", err))
+		return
+	}
+
+	// Validate the whole batch before appending any of it: a half-written tape
+	// is worse than a rejected one, because it looks like a complete run.
+	if !harnessNamePattern.MatchString(req.Harness) {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("harness %q must match %s (e.g. hermes, claude-code, omp)", req.Harness, harnessNamePattern))
+		return
+	}
+	if req.Harness == "agentd" {
+		writeError(w, http.StatusBadRequest, `harness "agentd" is reserved for runs this process drives; name the harness that actually ran the task`)
+		return
+	}
+	if len(req.Events) == 0 {
+		writeError(w, http.StatusBadRequest, "events is empty: nothing to append")
+		return
+	}
+	if len(req.Events) > maxForeignBatchEvents {
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("%d events exceeds the %d per batch limit; post in chunks (seq is assigned per event, so chunking is safe)", len(req.Events), maxForeignBatchEvents))
+		return
+	}
+	for i, e := range req.Events {
+		if !core.IsKnownRunEventType(core.RunEventType(e.Type)) {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("events[%d].type %q is not in the journal vocabulary; accepted: %s",
+				i, e.Type, strings.Join(core.RunEventTypeNames(), " ")))
+			return
+		}
+		// A scalar payload is stored verbatim and then decodes to nothing on
+		// every read, so it would be a row that exists and says nothing.
+		if len(e.Payload) > 0 && e.Payload[0] != '{' {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("events[%d].payload must be a JSON object (extra keys are kept verbatim), got %s", i, trunc(string(e.Payload), 40)))
+			return
+		}
+	}
+
+	// A run agentd drives has harness NULL or "agentd". Refuse to write into it.
+	if info, err := s.store.GetRunInfo(r.Context(), core.RunID(runID)); err == nil {
+		switch {
+		case info.Harness == "" || info.Harness == "agentd":
+			writeError(w, http.StatusConflict, fmt.Sprintf("run %s is driven by agentd itself; foreign events belong on their own run id", runID))
+			return
+		case info.Harness != req.Harness:
+			writeError(w, http.StatusConflict, fmt.Sprintf("run %s already belongs to harness %q, not %q", runID, info.Harness, req.Harness))
+			return
+		}
+	}
+
+	appended, duplicates := 0, 0
+	var lastSeq uint64
+	for i, e := range req.Events {
+		meta := e.Metadata
+		if meta == nil {
+			meta = map[string]any{}
+		}
+		// Batch-level harness/task_id are the ergonomic form: state them once
+		// per POST instead of repeating them on every event. Append reads them
+		// off metadata, which is also where thread_id already lives.
+		meta["harness"] = req.Harness
+		if req.TaskID != "" {
+			meta["task_id"] = req.TaskID
+		}
+		ev := &core.RunEvent{
+			RunID:     core.RunID(runID),
+			Type:      core.RunEventType(e.Type),
+			Metadata:  meta,
+			DedupeKey: e.DedupeKey,
+		}
+		if len(e.Payload) > 0 {
+			ev.Payload = e.Payload // json.RawMessage marshals through untouched
+		}
+		if e.TS > 0 {
+			ev.Timestamp = time.UnixMilli(e.TS).UTC()
+		}
+		switch err := s.store.Append(ev); {
+		case errors.Is(err, core.ErrDuplicateEvent):
+			// A retried batch is the normal case over a flaky link, not an
+			// error: the dedupe key already did its job.
+			duplicates++
+		case err != nil:
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("append events[%d] (%d appended, %d duplicate before this): %v", i, appended, duplicates, err))
+			return
+		default:
+			appended++
+			lastSeq = ev.SeqNum
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"run_id":     runID,
+		"harness":    req.Harness,
+		"task_id":    req.TaskID,
+		"appended":   appended,
+		"duplicates": duplicates,
+		"last_seq":   lastSeq,
+	})
+}
+
 func (s *Server) handleRunEventsPolling(w http.ResponseWriter, r *http.Request, runID string, afterSeq uint64, limit int) {
 	if limit == 0 || limit > 1000 {
 		limit = 100 // Default limit
@@ -1117,9 +1290,9 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	json.NewDecoder(r.Body).Decode(&req)
 
-	requestID, ok := s.resolveApproval(r.Context(), runID, req.RequestID)
-	if !ok {
-		writeError(w, http.StatusNotFound, "no pending approval requests")
+	requestID, err := s.resolveApproval(r.Context(), runID, req.RequestID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 
@@ -1145,9 +1318,9 @@ func (s *Server) handleReject(w http.ResponseWriter, r *http.Request) {
 	}
 	json.NewDecoder(r.Body).Decode(&req)
 
-	requestID, ok := s.resolveApproval(r.Context(), runID, req.RequestID)
-	if !ok {
-		writeError(w, http.StatusNotFound, "no pending approval requests")
+	requestID, err := s.resolveApproval(r.Context(), runID, req.RequestID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 
@@ -1162,21 +1335,35 @@ func (s *Server) handleReject(w http.ResponseWriter, r *http.Request) {
 // resolveApproval maps what the client sent (approval id, tool call id, or nothing) to the
 // suspended run's pending request id (runs.waiting_reason). The deck's chat mapper drops
 // data.approvalId today, so the UI often answers with the toolCallId or with no id at all.
-func (s *Server) resolveApproval(ctx context.Context, runID, id string) (string, bool) {
+//
+// It returns an error rather than a bool because the four ways this can fail are
+// four different operator situations -- the run does not exist, it is not parked
+// on an approval, it is parked but has lost its request id, the id sent belongs
+// to some other request -- and collapsing them into one "no pending approval
+// requests" 404 makes the operator re-derive by hand what the function already
+// knew. The run's actual status is the single most useful thing to say: a run
+// that already completed and a run that is still thinking need opposite responses.
+func (s *Server) resolveApproval(ctx context.Context, runID, id string) (string, error) {
 	info, err := s.store.GetRunInfo(ctx, core.RunID(runID))
-	if err != nil || info.Status != core.RunStatusAwaitingApproval || info.WaitingReason == "" {
-		return "", false
+	if err != nil {
+		return "", fmt.Errorf("run %s: %w", runID, err)
+	}
+	if info.Status != core.RunStatusAwaitingApproval {
+		return "", fmt.Errorf("run %s is %s, not awaiting approval: there is nothing to decide", runID, info.Status)
+	}
+	if info.WaitingReason == "" {
+		return "", fmt.Errorf("run %s is awaiting approval but its request id is missing from the journal; resume it to re-request", runID)
 	}
 	requestID := info.WaitingReason
 	if id == "" || id == requestID {
-		return requestID, true
+		return requestID, nil
 	}
 	if ev := s.findApprovalRequest(core.RunID(runID), requestID); ev != nil {
 		if pl, _ := ev.Payload.(*core.RunEventPayload); pl != nil && pl.ToolCallID == id {
-			return requestID, true
+			return requestID, nil
 		}
 	}
-	return "", false
+	return "", fmt.Errorf("run %s: %q matches neither the pending request id (%s) nor its tool call id; send that id, or omit it to answer whatever is pending", runID, id, requestID)
 }
 
 // findApprovalRequest returns the CONFIRMATION_REQUESTED event carrying requestID.
@@ -1402,9 +1589,9 @@ func (s *Server) ResumeRun(ctx context.Context, runID string, failInterrupted bo
 
 // DecideRun approves/rejects a run's pending approval from the CLI and continues it in-process.
 func (s *Server) DecideRun(ctx context.Context, runID string, approved bool, reason string, out io.Writer) error {
-	requestID, ok := s.resolveApproval(ctx, runID, "")
-	if !ok {
-		return fmt.Errorf("run %s has no pending approval", runID)
+	requestID, err := s.resolveApproval(ctx, runID, "")
+	if err != nil {
+		return err
 	}
 	if err := s.journalDecision(ctx, core.RunID(runID), requestID, approved, reason); err != nil {
 		return err
@@ -1415,16 +1602,173 @@ func (s *Server) DecideRun(ctx context.Context, runID string, approved bool, rea
 
 // PrintRuns lists recent runs, newest first.
 func (s *Server) PrintRuns(out io.Writer) error {
-	ids, err := s.store.ListRuns("", 20)
+	infos, err := s.store.ListRuns("", 20)
 	if err != nil {
 		return err
 	}
-	for _, id := range ids {
-		info, err := s.store.GetRunInfo(context.Background(), id)
-		if err != nil {
-			continue
+	for _, info := range infos {
+		fmt.Fprintf(out, "%s  %-16s step %-3d %s", info.RunID, info.Status, info.CurrentStep, info.StartedAt.Format(time.DateTime))
+		// A listing of failures that does not say why is a listing you have to
+		// leave to act on; last_error is now populated on every terminal path.
+		if info.LastError != "" {
+			fmt.Fprintf(out, "  %s", trunc(info.LastError, 60))
 		}
-		fmt.Fprintf(out, "%s  %-16s step %-3d %s\n", id, info.Status, info.CurrentStep, info.StartedAt.Format(time.DateTime))
+		fmt.Fprintln(out)
+	}
+	return nil
+}
+
+// PrintRunStats summarises one run: the row (status, step, why it ended) plus
+// the aggregates the journal already implies. --events appends the stream.
+//
+// This is the read half of the journal finally having a reader. Everything it
+// prints was already recorded and already computed by GetRunStats, which until
+// now had no caller at all -- a run log nothing could read back.
+func (s *Server) PrintRunStats(ctx context.Context, runID string, showEvents bool, out io.Writer) error {
+	info, err := s.store.GetRunInfo(ctx, core.RunID(runID))
+	if err != nil {
+		return err
+	}
+	stats, err := s.runLog.GetRunStats(core.RunID(runID))
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(out, "%s\n", info.RunID)
+	fmt.Fprintf(out, "  status    %s", info.Status)
+	if info.EndedAt != nil {
+		fmt.Fprintf(out, "  (%s)", info.EndedAt.Sub(info.StartedAt).Round(time.Millisecond))
+	}
+	fmt.Fprintf(out, "\n  started   %s\n", info.StartedAt.Format(time.DateTime))
+	if info.MaxSteps > 0 {
+		fmt.Fprintf(out, "  step      %d/%d\n", info.CurrentStep, info.MaxSteps)
+	} else {
+		// max_steps is 0 for rows written before the column existed; "5/0"
+		// reads as a budget of zero rather than as no budget recorded.
+		fmt.Fprintf(out, "  step      %d\n", info.CurrentStep)
+	}
+	if stats.UserQuery != "" {
+		fmt.Fprintf(out, "  query     %s\n", trunc(stats.UserQuery, 100))
+	}
+	if info.WaitingReason != "" {
+		fmt.Fprintf(out, "  waiting   %s\n", info.WaitingReason)
+	}
+	if info.LastError != "" {
+		fmt.Fprintf(out, "  error     %s\n", info.LastError)
+	}
+	fmt.Fprintf(out, "  events    %d\n", info.LastSeq)
+	fmt.Fprintf(out, "  llm       %d calls, %d tokens\n", stats.LLMCalls, stats.TotalTokens)
+	// FilesModified is deliberately not printed: nothing emits FILE_WRITTEN, so
+	// it is structurally zero and a zero that means "unmeasured" reads as "none".
+	if len(stats.ToolCalls) > 0 {
+		names := make([]string, 0, len(stats.ToolCalls))
+		for n := range stats.ToolCalls {
+			names = append(names, n)
+		}
+		slices.SortFunc(names, func(a, b string) int {
+			return cmp.Or(cmp.Compare(stats.ToolCalls[b], stats.ToolCalls[a]), cmp.Compare(a, b))
+		})
+		attempts := 0
+		fmt.Fprintf(out, "  tools     ")
+		for i, n := range names {
+			if i > 0 {
+				fmt.Fprintf(out, "  ")
+			}
+			fmt.Fprintf(out, "%s x%d", n, stats.ToolCalls[n])
+			attempts += stats.ToolCalls[n]
+		}
+		fmt.Fprintf(out, "  (%d ok, %d failed", stats.ToolsCalled, stats.ToolsFailed)
+		// An attempt that reached neither outcome is a tool call parked on a
+		// confirmation nobody answered. Left unprinted it reads as success.
+		if unresolved := attempts - stats.ToolsCalled - stats.ToolsFailed; unresolved > 0 {
+			fmt.Fprintf(out, ", %d unresolved", unresolved)
+		}
+		fmt.Fprintln(out, ")")
+	}
+
+	if !showEvents {
+		return nil
+	}
+	events, err := s.runLog.GetRunEvents(core.RunID(runID))
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(out)
+	for _, ev := range events {
+		fmt.Fprintf(out, "%4d %-24s %s\n", ev.SeqNum, ev.Type, eventSummary(ev))
+	}
+	return nil
+}
+
+// PrintTools answers the cross-run question the journal could hold but nothing
+// asked: which tools does this agent actually reach for, and how do those calls
+// end. With a name it lists every invocation of that one tool.
+//
+// ponytail: a full scan -- every run, every event, in Go. The live journal is
+// 202 events; an index on tool_name would be a schema migration to speed up a
+// query that already returns instantly. Revisit when a scan is visibly slow,
+// not before.
+func (s *Server) PrintTools(ctx context.Context, name string, out io.Writer) error {
+	infos, err := s.store.ListRuns("", 0)
+	if err != nil {
+		return err
+	}
+	type outcome struct{ started, ok, failed int }
+	agg := map[string]*outcome{}
+	for _, info := range infos {
+		events, err := s.runLog.GetRunEvents(info.RunID)
+		if err != nil {
+			return err
+		}
+		for _, ev := range events {
+			p, _ := ev.Payload.(*core.RunEventPayload)
+			if p == nil || p.ToolName == "" {
+				continue
+			}
+			if name != "" && p.ToolName != name {
+				continue
+			}
+			if agg[p.ToolName] == nil {
+				agg[p.ToolName] = &outcome{}
+			}
+			switch ev.Type {
+			case core.RunEventToolCallStarted:
+				agg[p.ToolName].started++
+				if name != "" {
+					args, _ := json.Marshal(p.Input)
+					fmt.Fprintf(out, "%s  %-16s %s\n", info.RunID, info.Status, trunc(string(args), 90))
+				}
+			case core.RunEventToolCallCompleted:
+				agg[p.ToolName].ok++
+			case core.RunEventToolCallFailed:
+				agg[p.ToolName].failed++
+				if name != "" {
+					fmt.Fprintf(out, "%s  %-16s FAILED %s\n", info.RunID, "", trunc(p.Error, 90))
+				}
+			}
+		}
+	}
+	if len(agg) == 0 {
+		fmt.Fprintf(out, "no tool calls journaled%s\n", map[bool]string{true: " for " + name}[name != ""])
+		return nil
+	}
+	names := make([]string, 0, len(agg))
+	for n := range agg {
+		names = append(names, n)
+	}
+	slices.SortFunc(names, func(a, b string) int {
+		return cmp.Or(cmp.Compare(agg[b].started, agg[a].started), cmp.Compare(a, b))
+	})
+	if name != "" {
+		fmt.Fprintln(out)
+	}
+	for _, n := range names {
+		o := agg[n]
+		fmt.Fprintf(out, "%-24s %3d calls  %3d ok  %3d failed", n, o.started, o.ok, o.failed)
+		if u := o.started - o.ok - o.failed; u > 0 {
+			fmt.Fprintf(out, "  %3d unresolved", u)
+		}
+		fmt.Fprintln(out)
 	}
 	return nil
 }
@@ -1459,7 +1803,14 @@ func eventSummary(ev *core.RunEvent) string {
 	case p.Error != "":
 		return "error: " + p.Error
 	case p.ToolName != "":
-		args, _ := json.Marshal(p.Input)
+		// A completed call carries an output and no input. Marshalling the
+		// absent field printed "null" next to the tool name, which reads as a
+		// tool that returned nothing rather than as the wrong field.
+		detail := p.Input
+		if detail == nil {
+			detail = p.Output
+		}
+		args, _ := json.Marshal(detail)
 		return p.ToolName + " " + trunc(string(args), 80)
 	case p.Message != nil:
 		return trunc(p.Message.Content, 80)

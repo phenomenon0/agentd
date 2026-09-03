@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 )
@@ -15,7 +16,7 @@ import (
 // - RunID for tracking complete agent runs
 // - Canonical event types (RUN_STARTED, STEP_STARTED, TOOL_CALL, etc.)
 // - Append-only event log for audit and replay
-// - Checkpoint/replay functionality
+// - Checkpoint persistence
 // - Event bus for real-time subscriptions
 
 // RunID uniquely identifies an agent run
@@ -68,15 +69,54 @@ const (
 	RunEventConfirmationApproved  RunEventType = "CONFIRMATION_APPROVED"
 	RunEventConfirmationDenied    RunEventType = "CONFIRMATION_DENIED"
 
-	// Replay events
+	// Checkpoint events
 	RunEventCheckpointSaved RunEventType = "CHECKPOINT_SAVED"
-	RunEventReplayStarted   RunEventType = "REPLAY_STARTED"
-	RunEventReplayCompleted RunEventType = "REPLAY_COMPLETED"
-	RunEventReplayFailed    RunEventType = "REPLAY_FAILED"
 
 	// Artifact events (AG-UI compatible)
 	RunEventArtifactCreated RunEventType = "ArtifactCreated"
 )
+
+// knownRunEventTypes is the journal's vocabulary as a set, and it is the trust
+// boundary for foreign tapes: POST /runs/{id}/events accepts only these names.
+// The corpus exists to compare one task across harnesses, so an event that does
+// not land in a shared vocabulary is an event nothing can be compared against --
+// better refused at the door, with the list, than stored as a string no query
+// will ever group on.
+//
+// TestEventVocabularyIsComplete keeps this in step with the const block above,
+// failing in both directions, so a type added to one and not the other is a
+// test failure rather than a silent 400 at someone's first foreign append.
+var knownRunEventTypes = map[RunEventType]bool{
+	RunEventRunStarted: true, RunEventRunCompleted: true, RunEventRunFailed: true,
+	RunEventRunCancelled: true, RunEventRunResumed: true,
+	RunEventStepStarted: true, RunEventStepCompleted: true, RunEventStepFailed: true,
+	RunEventToolCallStarted: true, RunEventToolCallCompleted: true,
+	RunEventToolCallFailed: true, RunEventToolChunkReceived: true,
+	RunEventFileWritten: true, RunEventFileRead: true, RunEventPatchApplied: true,
+	RunEventDiagnosticsUpdated: true,
+	RunEventLLMCallStarted:     true, RunEventLLMCallCompleted: true,
+	RunEventLLMCallFailed: true, RunEventPlacementDecided: true,
+	RunEventTextMessageStart: true, RunEventTextMessageContent: true,
+	RunEventTextMessageEnd: true,
+	RunEventModeChanged:    true, RunEventConfirmationRequested: true,
+	RunEventConfirmationApproved: true, RunEventConfirmationDenied: true,
+	RunEventCheckpointSaved: true,
+	RunEventArtifactCreated: true,
+}
+
+// IsKnownRunEventType reports whether t is in the journal's vocabulary.
+func IsKnownRunEventType(t RunEventType) bool { return knownRunEventTypes[t] }
+
+// RunEventTypeNames returns the accepted vocabulary, sorted, so a rejection can
+// tell the caller what IS allowed rather than only that its guess was wrong.
+func RunEventTypeNames() []string {
+	names := make([]string, 0, len(knownRunEventTypes))
+	for t := range knownRunEventTypes {
+		names = append(names, string(t))
+	}
+	sort.Strings(names)
+	return names
+}
 
 // RunEvent represents a single event in a run log
 type RunEvent struct {
@@ -91,6 +131,18 @@ type RunEvent struct {
 	DedupeKey    string         `json:"dedupe_key,omitempty"` // idempotency key; UNIQUE per run when set
 	Payload      any            `json:"payload,omitempty"`
 	Metadata     map[string]any `json:"metadata,omitempty"`
+
+	// RawPayload is what was actually stored, before it was narrowed into
+	// RunEventPayload. Set on read only (scanEvents); ignored on write.
+	//
+	// A foreign harness posts its own vocabulary -- Claude Code's
+	// permission_decision and hook_event_name, Hermes's environment, whatever
+	// OMP turns out to carry -- and the typed struct has no field for any of
+	// it. Append stores those keys verbatim, so the tape is complete on disk;
+	// without this the only way back to them from Go is raw SQL, and a corpus
+	// that can only be mined by leaving the language is a corpus that will be
+	// mined with whatever fields someone whitelisted in 2026.
+	RawPayload json.RawMessage `json:"-"`
 }
 
 // RunEventPayload contains typed event data
@@ -204,7 +256,7 @@ type RunStore interface {
 	RunEventStore
 	TailChannel(ctx context.Context, runID RunID, fromSeq uint64, pollInterval time.Duration) <-chan *RunEvent
 	GetRunStatus(runID RunID) (string, error)
-	ListRuns(status string, limit int) ([]RunID, error)
+	ListRuns(status string, limit int) ([]*RunInfo, error)
 	TryAcquireLease(ctx context.Context, runID RunID, owner string, duration time.Duration) (bool, error)
 	ExtendLease(ctx context.Context, runID RunID, owner string, duration time.Duration) error
 	ReleaseLease(ctx context.Context, runID RunID, owner string) error
@@ -515,110 +567,6 @@ func (rl *RunLog) EmitAssistantMessage(runID RunID, content string) error {
 	return rl.EmitTextMessageEnd(runID, messageID)
 }
 
-// ============================================================================
-// Replay Functionality
-// ============================================================================
-
-// ReplayOptions configures replay behavior
-type ReplayOptions struct {
-	FromSeq           uint64  // Start from this sequence number
-	SpeedMultiplier   float64 // Speed up replay (1.0 = real-time)
-	MaxSteps          int     // Stop after this many steps
-	SkipConfirmations bool    // Auto-approve all confirmations
-}
-
-// ReplayResult contains the result of a replay
-type ReplayResult struct {
-	RunID       RunID
-	Success     bool
-	StepsPlayed int
-	Error       string
-	Duration    time.Duration
-}
-
-// Replay replays a run from the log
-func (rl *RunLog) Replay(ctx context.Context, runID RunID, opts ReplayOptions) (*ReplayResult, error) {
-	rl.Emit(&RunEvent{RunID: runID, Type: RunEventReplayStarted})
-
-	startTime := time.Now()
-	result := &ReplayResult{RunID: runID}
-
-	defer func() {
-		result.Duration = time.Since(startTime)
-		result.Success = (result.Error == "")
-		if result.Success {
-			rl.Emit(&RunEvent{RunID: runID, Type: RunEventReplayCompleted})
-		} else {
-			rl.Emit(&RunEvent{RunID: runID, Type: RunEventReplayFailed, Payload: &RunEventPayload{Error: result.Error}})
-		}
-	}()
-
-	// Get events for replay
-	events, err := rl.store.Query(runID, opts.FromSeq, 1000) // TODO: pagination
-	if err != nil {
-		result.Error = fmt.Sprintf("failed to query events: %v", err)
-		return result, err
-	}
-
-	// Group events by correlation ID for deterministic replay
-	corrGroups := make(map[MsgID][]*RunEvent)
-	for _, event := range events {
-		if event.Correlation != InvalidMsgID {
-			corrGroups[event.Correlation] = append(corrGroups[event.Correlation], event)
-		}
-	}
-
-	// Process events in sequence
-	stepCount := 0
-	for _, event := range events {
-		select {
-		case <-ctx.Done():
-			result.Error = "replay cancelled"
-			return result, ctx.Err()
-		default:
-		}
-
-		// Apply speed control
-		if opts.SpeedMultiplier != 0 && !event.Timestamp.IsZero() {
-			// Calculate delay to maintain real-time pacing
-			elapsed := time.Since(startTime)
-			eventTime := event.Timestamp.Sub(events[0].Timestamp)
-			expectedElapsed := time.Duration(float64(eventTime) / opts.SpeedMultiplier)
-
-			if expectedElapsed > elapsed {
-				time.Sleep(expectedElapsed - elapsed)
-			}
-		}
-
-		// Handle different event types
-		switch event.Type {
-		case RunEventRunCompleted, RunEventRunFailed:
-			// End of run
-			return result, nil
-		case RunEventStepStarted:
-			stepCount++
-			if opts.MaxSteps > 0 && stepCount > opts.MaxSteps {
-				result.Error = "max steps reached"
-				return result, nil
-			}
-		case RunEventConfirmationRequested:
-			if !opts.SkipConfirmations {
-				// In real replay, this would trigger UI or auto-decision
-				rl.Emit(&RunEvent{
-					RunID:   runID,
-					Type:    RunEventConfirmationApproved,
-					AgentID: event.AgentID,
-					Payload: &RunEventPayload{Error: "auto-approved during replay"},
-				})
-			}
-		}
-
-		result.StepsPlayed++
-	}
-
-	return result, nil
-}
-
 // GetRunStatus returns the current status of a run
 func (rl *RunLog) GetRunStatus(runID RunID) (RunEventType, error) {
 	rl.mu.RLock()
@@ -642,11 +590,18 @@ func (rl *RunLog) GetRunStatus(runID RunID) (RunEventType, error) {
 	return lastStatus, nil
 }
 
-// GetRunEvents returns all events for a run
+// GetRunEvents returns all events for a run.
+//
+// ponytail: capped at the first 1000 events, silently. Every stat derived from
+// this -- and every count in RunStats -- is therefore a floor, not a total, for
+// a run longer than that. The live journal holds 202 events across all runs, so
+// paginating today would be building for a ceiling nothing is near; the cap is
+// named here rather than removed so the first caller that hits it knows why its
+// numbers stopped growing.
 func (rl *RunLog) GetRunEvents(runID RunID) ([]*RunEvent, error) {
 	rl.mu.RLock()
 	defer rl.mu.RUnlock()
-	return rl.store.Query(runID, 0, 1000) // TODO: proper pagination
+	return rl.store.Query(runID, 0, 1000)
 }
 
 // GetRunStats returns statistics for a run
@@ -677,8 +632,27 @@ func (rl *RunLog) GetRunStats(runID RunID) (*RunStats, error) {
 			}
 		case RunEventStepCompleted:
 			stats.StepsCompleted++
+		case RunEventToolCallStarted:
+			// The histogram counts ATTEMPTS, not completions. In the live
+			// journal 10 tool calls started, 5 completed and 2 failed: the
+			// other 3 were requested and never resolved (a confirmation nobody
+			// answered). A histogram keyed on completions calls those three
+			// runs tool-free, which is the opposite of what happened. Attempts
+			// minus ToolsCalled minus ToolsFailed is that unresolved tail.
+			//
+			// It also replaces FilesModified as the answer to "what did this
+			// run touch": nothing emits FILE_WRITTEN, so that counter is
+			// structurally zero, while every tool call names its tool here.
+			if payload, ok := event.Payload.(*RunEventPayload); ok && payload.ToolName != "" {
+				if stats.ToolCalls == nil {
+					stats.ToolCalls = map[string]int{}
+				}
+				stats.ToolCalls[payload.ToolName]++
+			}
 		case RunEventToolCallCompleted:
 			stats.ToolsCalled++
+		case RunEventToolCallFailed:
+			stats.ToolsFailed++
 		case RunEventFileWritten:
 			stats.FilesModified++
 		case RunEventLLMCallCompleted:
@@ -698,63 +672,21 @@ func (rl *RunLog) GetRunStats(runID RunID) (*RunStats, error) {
 
 // RunStats contains aggregated statistics for a run
 type RunStats struct {
-	RunID          RunID         `json:"run_id"`
-	Mode           AgentMode     `json:"mode"`
-	UserQuery      string        `json:"user_query"`
-	StartTime      time.Time     `json:"start_time"`
-	EndTime        time.Time     `json:"end_time"`
-	Duration       time.Duration `json:"duration"`
-	Success        bool          `json:"success"`
-	Error          string        `json:"error,omitempty"`
-	StepsCompleted int           `json:"steps_completed"`
-	ToolsCalled    int           `json:"tools_called"`
-	FilesModified  int           `json:"files_modified"`
-	LLMCalls       int           `json:"llm_calls"`
-	TotalTokens    int           `json:"total_tokens"`
-}
-
-// ============================================================================
-// File-based Event Store Implementation
-// ============================================================================
-
-// FileRunEventStore stores events in Cowrie format
-type FileRunEventStore struct {
-	basePath string
-}
-
-// NewFileRunEventStore creates a file-based event store
-func NewFileRunEventStore(basePath string) *FileRunEventStore {
-	return &FileRunEventStore{basePath: basePath}
-}
-
-func (s *FileRunEventStore) Append(event *RunEvent) error {
-	// TODO: Implement file-based storage
-	// For now, this is a placeholder
-	return nil
-}
-
-func (s *FileRunEventStore) Query(runID RunID, fromSeq uint64, limit int) ([]*RunEvent, error) {
-	// TODO: Implement query logic
-	return []*RunEvent{}, nil
-}
-
-func (s *FileRunEventStore) QueryByType(runID RunID, eventType RunEventType) ([]*RunEvent, error) {
-	// TODO: Implement type query
-	return []*RunEvent{}, nil
-}
-
-func (s *FileRunEventStore) QueryByCorrelation(correlation MsgID) ([]*RunEvent, error) {
-	// TODO: Implement correlation query
-	return []*RunEvent{}, nil
-}
-
-func (s *FileRunEventStore) GetLastSeqNum(runID RunID) (uint64, error) {
-	// TODO: Implement sequence tracking
-	return 0, nil
-}
-
-func (s *FileRunEventStore) Close() error {
-	return nil
+	RunID          RunID          `json:"run_id"`
+	Mode           AgentMode      `json:"mode"`
+	UserQuery      string         `json:"user_query"`
+	StartTime      time.Time      `json:"start_time"`
+	EndTime        time.Time      `json:"end_time"`
+	Duration       time.Duration  `json:"duration"`
+	Success        bool           `json:"success"`
+	Error          string         `json:"error,omitempty"`
+	StepsCompleted int            `json:"steps_completed"`
+	ToolsCalled    int            `json:"tools_called"`
+	ToolsFailed    int            `json:"tools_failed"`
+	ToolCalls      map[string]int `json:"tool_calls,omitempty"`
+	FilesModified  int            `json:"files_modified"`
+	LLMCalls       int            `json:"llm_calls"`
+	TotalTokens    int            `json:"total_tokens"`
 }
 
 // ============================================================================

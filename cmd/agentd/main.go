@@ -178,6 +178,22 @@ func main() {
 		return
 	}
 
+	// tape and status are handled before the store is opened. tape POSTs to a
+	// running agentd over HTTP and status only reads the resolved config, so
+	// neither needs the journal -- and `tape claude-hook` runs on every single
+	// tool call of every Claude Code session, where opening a SQLite file the
+	// server already holds would be a cost paid thousands of times for nothing.
+	switch cmd {
+	case "tape":
+		if err := runTape(args); err != nil {
+			log.Fatal(err)
+		}
+		return
+	case "status":
+		printStatus(config, os.Stdout)
+		return
+	}
+
 	// CLI paths: same store and recovery service, no HTTP listener, no scan loop
 	s, err := server.NewServer(config)
 	if err != nil {
@@ -224,8 +240,19 @@ func main() {
 		if err := s.PrintRuns(os.Stdout); err != nil {
 			log.Fatal(err)
 		}
+	case "show":
+		if len(args) == 0 {
+			log.Fatal("usage: agentd show <run_id> [--events]")
+		}
+		if err := s.PrintRunStats(ctx, args[0], len(args) > 1 && args[1] == "--events", os.Stdout); err != nil {
+			log.Fatalf("show: %v", err)
+		}
+	case "tools":
+		if err := s.PrintTools(ctx, strings.Join(args, " "), os.Stdout); err != nil {
+			log.Fatalf("tools: %v", err)
+		}
 	default:
-		log.Fatalf("unknown command %q (serve|run|resume|approve|reject|runs)", cmd)
+		log.Fatalf("unknown command %q (serve|status|run|resume|approve|reject|runs|show|tools|tape)", cmd)
 	}
 }
 

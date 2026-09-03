@@ -679,7 +679,15 @@ func (a *AgentLoop) requestApproval(ctx context.Context, toolCallID string, tool
 func (a *AgentLoop) executeTool(ctx context.Context, toolName string, args map[string]any) (string, error) {
 	t, ok := a.config.Tools.Get(toolName)
 	if !ok {
-		return "", fmt.Errorf("unknown tool: %s", toolName)
+		// This string's reader is the model: it goes back as the tool result and
+		// the next step is chosen from it, with no human in the path. Naming the
+		// registry lets the model correct itself in one step -- a guessed tool
+		// name is the most common recoverable model error there is, and the
+		// registry is the only thing that can say what the right guess was.
+		if len(a.config.Tools.names) == 0 {
+			return "", fmt.Errorf("unknown tool: %s (this run has no tools registered at all)", toolName)
+		}
+		return "", fmt.Errorf("unknown tool: %s. Available tools: %s", toolName, strings.Join(a.config.Tools.names, ", "))
 	}
 	return t.Run(ctx, args)
 }

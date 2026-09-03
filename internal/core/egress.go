@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -43,7 +44,9 @@ func InstallEgressGuard(hosts ...string) {
 			if egressAllowed(host) {
 				return base(ctx, network, addr)
 			}
-			return nil, fmt.Errorf("egress denied: host %q not in allowlist", host)
+			return nil, fmt.Errorf("egress denied: host %q is not on the allowlist (allowed: %s). "+
+				"Set AGENTD_EGRESS_ALLOW=host1,host2 before starting agentd, or call core.AllowEgress. "+
+				"Loopback needs no entry", host, allowedHosts())
 		}
 	})
 }
@@ -76,4 +79,22 @@ func egressAllowed(host string) bool {
 	egressMu.Lock()
 	defer egressMu.Unlock()
 	return egressAllow[h]
+}
+
+// allowedHosts renders the allowlist for the denial message. Empty is the
+// common case and the one worth spelling out: an operator who set no
+// AGENTD_EGRESS_ALLOW sees "none" and knows the guard is on and unconfigured,
+// not that their hostname was rejected for some subtler reason.
+func allowedHosts() string {
+	egressMu.Lock()
+	defer egressMu.Unlock()
+	if len(egressAllow) == 0 {
+		return "none"
+	}
+	hosts := make([]string, 0, len(egressAllow))
+	for h := range egressAllow {
+		hosts = append(hosts, h)
+	}
+	sort.Strings(hosts)
+	return strings.Join(hosts, ", ")
 }
