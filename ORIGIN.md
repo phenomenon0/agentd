@@ -8,7 +8,7 @@ per-file provenance run e.g.
 
 | agentd | origin |
 |---|---|
-| `internal/core/{agent_loop,recovery,runlog,runlog_sqlite,snapshot,mode,workspace,schema,dag,llm_client,approval_broker,tools_workspace,tools_web}.go` | `core/` (same names) |
+| `internal/core/{agent_loop,recovery,runlog,runlog_sqlite,snapshot,mode,workspace,schema,dag,llm_client,tools_workspace,tools_web}.go` | `core/` (same names) |
 | `internal/tools/ns_linux.go` | `tools/codeexec_namespace_linux.go` |
 | `internal/server/server.go` | `cmd/agentgo-server/main.go` |
 
