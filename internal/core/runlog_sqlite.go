@@ -33,6 +33,12 @@ type SQLiteRunEventStore struct {
 	dbPath string
 	mu     sync.RWMutex
 
+	// Secrets vault (spec C.2): run_secrets rows are AES-256-GCM encrypted
+	// under the deployment wrap key, in the one format every vault home shares
+	// (vault.go). A nil vault is disabled and SaveSecret fails closed with
+	// ErrVaultDisabled — never an ephemeral key.
+	vault *VaultCrypto
+
 	// Prepared statements for performance
 	stmtQuery           *sql.Stmt
 	stmtQueryByType     *sql.Stmt
@@ -45,6 +51,12 @@ type SQLiteRunEventStore struct {
 type SQLiteStoreConfig struct {
 	// Path to the SQLite database file
 	DBPath string
+
+	// WrapKey is the optional run_secrets wrapping-key material (spec C.2.3):
+	// AGENTD_WRAP_KEY / a mounted key file in agentd standalone, fabricd-held
+	// in ledger mode. nil = vault disabled (SaveSecret fails with a clear
+	// error; never an ephemeral key). The material is never stored or logged.
+	WrapKey []byte
 
 	// WAL mode for better concurrent access (default: true)
 	WALMode bool
@@ -111,6 +123,14 @@ func NewSQLiteRunEventStore(config SQLiteStoreConfig) (*SQLiteRunEventStore, err
 	if err := store.prepareStatements(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to prepare statements: %w", err)
+	}
+
+	// Enable the secrets vault when the caller supplied wrap material.
+	if len(config.WrapKey) > 0 {
+		if err := store.SetWrapKey(config.WrapKey); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("failed to configure vault wrap key: %w", err)
+		}
 	}
 
 	return store, nil
@@ -238,6 +258,31 @@ func migrateSchema(db *sql.DB) error {
 
 	// Index for snapshot lookup
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_snapshots_run ON snapshots(run_id, seq DESC)`)
+
+	// ============================================================================
+	// Migration 3: Secrets Vault (spec C.2.1)
+	// ============================================================================
+	// One encrypted secret per (run, key_name). ciphertext is nonce||AES-256-GCM
+	// of the plaintext (never the plaintext itself, so no journal/DB scan can
+	// recover it). wrap_key_id is the fingerprint of the deployment key that
+	// encrypted the row (C.2.3), kept per row so a wrap-key rotation can
+	// re-encrypt exactly the affected rows offline. revoked_at IS NULL = live;
+	// a revoked row is kept for audit and never returned by LoadSecrets. STRICT
+	// typing keeps the BLOB column honest.
+	_, err = db.Exec(`
+		CREATE TABLE IF NOT EXISTS run_secrets (
+			run_id       TEXT NOT NULL,
+			key_name     TEXT NOT NULL,   -- "llm.api_key", "tool_bridge.token", ...
+			ciphertext   BLOB NOT NULL,   -- nonce||AES-256-GCM(plaintext)
+			wrap_key_id  TEXT NOT NULL,   -- fingerprint of the wrapping key (C.2.3)
+			created_at   INTEGER NOT NULL,
+			revoked_at   INTEGER,         -- NULL = live
+			PRIMARY KEY (run_id, key_name)
+		) STRICT
+	`)
+	if err != nil {
+		return fmt.Errorf("create run_secrets table: %w", err)
+	}
 
 	return nil
 }
@@ -1055,6 +1100,141 @@ func (s *SQLiteRunEventStore) GetEventByDedupeKey(ctx context.Context, runID Run
 		return nil, nil
 	}
 	return events[0], nil
+}
+
+// ============================================================================
+// Secrets Vault (spec C.2) — run_secrets store methods
+// ============================================================================
+// These implement SecretStore (vault.go) against the run_secrets table. Each
+// method is one atomic statement executed under the same mu discipline as
+// Append. Plaintext is AES-256-GCM encrypted BEFORE it reaches SQLite and is
+// never logged; the vault never touches run_events, so it bypasses Append's
+// redaction by construction and never appears as an event row.
+
+// SetWrapKey enables (or, with nil/empty material, disables) the run_secrets
+// vault with the given wrapping-key material. Any length is accepted: the
+// AES-256 key and the wrap_key_id are derived by VaultCrypto under separate
+// domains (spec C.2.3, vault.go). The material itself is never stored.
+func (s *SQLiteRunEventStore) SetWrapKey(material []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.vault = NewVaultCrypto(material)
+	return nil
+}
+
+// SaveSecret encrypts plaintext under the store's wrap key and stores it for
+// runID under keyName (spec C.2.2). Rows are one-per-(run,key); saving again
+// replaces the row (reviving a revoked row with fresh ciphertext — an explicit
+// re-store, not a resume). Fails with ErrVaultDisabled when no wrap key is
+// configured.
+func (s *SQLiteRunEventStore) SaveSecret(ctx context.Context, runID RunID, keyName, plaintext string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.vault == nil {
+		return ErrVaultDisabled
+	}
+	ct, err := s.vault.Seal(plaintext)
+	if err != nil {
+		return fmt.Errorf("save secret %s: %w", keyName, err)
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO run_secrets (run_id, key_name, ciphertext, wrap_key_id, created_at, revoked_at)
+		VALUES (?, ?, ?, ?, ?, NULL)
+		ON CONFLICT(run_id, key_name) DO UPDATE SET
+			ciphertext = excluded.ciphertext,
+			wrap_key_id = excluded.wrap_key_id,
+			created_at = excluded.created_at,
+			revoked_at = NULL
+	`, string(runID), keyName, ct, s.vault.KeyID(), time.Now().UnixMilli())
+	if err != nil {
+		return fmt.Errorf("save secret %s: %w", keyName, err)
+	}
+	return nil
+}
+
+// LoadSecrets decrypts and returns every LIVE secret for runID (spec C.2.2);
+// revoked rows are omitted — probe SecretState to tell "revoked" from "absent".
+// A row encrypted under a different wrap key is a hard error: the vault is
+// unreadable until the right key is mounted or the row is re-encrypted.
+func (s *SQLiteRunEventStore) LoadSecrets(ctx context.Context, runID RunID) (map[string]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT key_name, ciphertext, wrap_key_id FROM run_secrets
+		WHERE run_id = ? AND revoked_at IS NULL
+	`, string(runID))
+	if err != nil {
+		return nil, fmt.Errorf("load secrets: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]string)
+	for rows.Next() {
+		var keyName, wrapID string
+		var ct []byte
+		if err := rows.Scan(&keyName, &ct, &wrapID); err != nil {
+			return nil, fmt.Errorf("load secrets: %w", err)
+		}
+		if s.vault == nil {
+			return nil, fmt.Errorf("load secret %s: %w (row encrypted under wrap key %s)", keyName, ErrVaultDisabled, wrapID)
+		}
+		if wrapID != s.vault.KeyID() {
+			return nil, fmt.Errorf("load secret %s: encrypted under wrap key %s, current is %s (mount the right key or rotate)", keyName, wrapID, s.vault.KeyID())
+		}
+		pt, err := s.vault.Open(ct)
+		if err != nil {
+			return nil, fmt.Errorf("load secret %s: %w", keyName, err)
+		}
+		out[keyName] = pt
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("load secrets: %w", err)
+	}
+	return out, nil
+}
+
+// RevokeSecret idempotently marks the (run, key) row revoked (spec C.2.6).
+// The row is kept for audit; a revoked row is never returned by LoadSecrets
+// and a resume refuses it. No row = no-op success.
+func (s *SQLiteRunEventStore) RevokeSecret(ctx context.Context, runID RunID, keyName string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE run_secrets SET revoked_at = ?
+		WHERE run_id = ? AND key_name = ? AND revoked_at IS NULL
+	`, time.Now().UnixMilli(), string(runID), keyName)
+	if err != nil {
+		return fmt.Errorf("revoke secret %s: %w", keyName, err)
+	}
+	return nil
+}
+
+// SecretState classifies the stored row for one (run, key): SecretAbsent when
+// the run was never started with that secret, SecretLive while the row is
+// usable, SecretRevoked once RevokeSecret ran. The resume path uses this to
+// inject a live key and to refuse (not retry) a revoked one.
+func (s *SQLiteRunEventStore) SecretState(ctx context.Context, runID RunID, keyName string) (SecretState, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var revoked sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT revoked_at FROM run_secrets WHERE run_id = ? AND key_name = ?
+	`, string(runID), keyName).Scan(&revoked)
+	if err == sql.ErrNoRows {
+		return SecretAbsent, nil
+	}
+	if err != nil {
+		return SecretAbsent, fmt.Errorf("secret state %s: %w", keyName, err)
+	}
+	if revoked.Valid {
+		return SecretRevoked, nil
+	}
+	return SecretLive, nil
 }
 
 // ============================================================================

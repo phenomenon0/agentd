@@ -3,10 +3,11 @@ package core
 import "regexp"
 
 // Journal redaction: applied to marshaled event JSON in SQLiteRunEventStore.Append, the one
-// choke point for tool args, tool results, LLM messages, and (via TailChannel) the SSE stream.
-// Patterns must be JSON-safe: a match may never include a `"` or `\` it doesn't put back,
-// so the workspace key=value patterns (optional quotes) are NOT reused here.
-// ponytail: snapshots are gzip blobs and are not redacted; add there if secrets ever land in messages.
+// choke point for tool args, tool results, LLM messages, and (via TailChannel) the SSE stream,
+// and to marshaled snapshot JSON in MarshalSnapshot between marshal and gzip (the durable
+// checkpoint blob can carry the same tool outputs). Patterns must be JSON-safe: a match may
+// never include a `"` or `\` it doesn't put back, so the workspace key=value patterns (optional
+// quotes) are NOT reused here.
 
 type redactRule struct {
 	re   *regexp.Regexp

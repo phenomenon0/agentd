@@ -49,6 +49,7 @@ type ServerConfig struct {
 	LLMModel      string   `json:"llm_model"`
 	WorkspaceRoot string   `json:"workspace_root"`
 	Token         string   `json:"-"`            // AGENTD_TOKEN; empty = open (local default)
+	WrapKey       []byte   `json:"-"`            // run_secrets wrapping-key material (AGENTD_WRAP_KEY / --wrap-key-file); nil = vault disabled
 	EgressAllow   []string `json:"egress_allow"` // extra hostnames; loopback + LLM host always allowed
 }
 
@@ -75,7 +76,8 @@ const Version = "0.1.0-m3"
 type Server struct {
 	config   ServerConfig
 	store    core.RunStore
-	runLog   *core.RunLog // server-side journal writes (RUN_CANCELLED)
+	vault    core.SecretStore // run_secrets vault (spec C.2); agentd's store is SQLite and implements it
+	runLog   *core.RunLog     // server-side journal writes (RUN_CANCELLED)
 	recovery *core.RecoveryService
 	workerID string
 
@@ -92,8 +94,11 @@ type runState struct {
 }
 
 func NewServer(config ServerConfig) (*Server, error) {
-	// Create store
-	store, err := core.NewSQLiteRunEventStoreDefault(config.DBPath)
+	// Create store (SQLite in agentd standalone; the vault wrap key, when
+	// configured, enables run_secrets — spec C.2.3).
+	storeCfg := core.DefaultSQLiteStoreConfig(config.DBPath)
+	storeCfg.WrapKey = config.WrapKey
+	store, err := core.NewSQLiteRunEventStore(storeCfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create store: %w", err)
 	}
@@ -115,6 +120,7 @@ func NewServer(config ServerConfig) (*Server, error) {
 	s := &Server{
 		config:   config,
 		store:    store,
+		vault:    store, // SQLiteRunEventStore implements SecretStore; server talks only to the interface
 		runLog:   core.NewRunLog(store),
 		recovery: recovery,
 		workerID: workerID,
@@ -592,6 +598,30 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 	}
 	s.runs[runID] = state
 	s.mu.Unlock()
+
+	// Secrets vault (spec C.2.4): persist the api key BEFORE the loop starts,
+	// so a crash/resume on this or another node can rebuild the client. Only
+	// the key_name is remembered by the run — RunConfig stays key-free
+	// (runlog.go:166) and the live loop already holds the key in memory.
+	// Unkeyed (local) runs have no vault row and are unchanged. A keyed run
+	// with no wrap key configured fails here with a clear error instead of
+	// starting a run that could never resume.
+	//
+	// After the busy check, not before it: the row is one-per-(run,key) and an
+	// upsert, so saving ahead of the check would let a duplicate POST for an
+	// already-active run overwrite the live run's stored key and hand its next
+	// resume the wrong credential — while still answering 409.
+	if llmAPIKey != "" {
+		if err := s.vault.SaveSecret(ctx, core.RunID(runID), core.VaultKeyLLMAPIKey, llmAPIKey); err != nil {
+			s.mu.Lock()
+			delete(s.runs, runID)
+			s.mu.Unlock()
+			cancel()
+			close(state.done)
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to store run secret: %v", err))
+			return
+		}
+	}
 
 	// Start run in background
 	go func() {
@@ -1281,8 +1311,9 @@ func (s *Server) newLoop(p loopParams) (*core.AgentLoop, error) {
 }
 
 // resumeRun is the RecoveryService handler: rebuild the loop from the run's journaled
-// config and continue it. LLM api keys are never journaled, so a resumed run on a keyed
-// remote provider will fail auth — local backends are the M1 target.
+// config and continue it. LLM api keys are never journaled (runlog.go:166), but the
+// secrets vault (spec C.2.5) restores the key from run_secrets before the loop is
+// built — this is what lets a keyed-provider run resume on this or another node.
 func (s *Server) resumeRun(ctx context.Context, runID core.RunID, snap *core.Snapshot, _ uint64) error {
 	started, err := s.store.QueryByType(runID, core.RunEventRunStarted)
 	if err != nil || len(started) == 0 {
@@ -1293,10 +1324,14 @@ func (s *Server) resumeRun(ctx context.Context, runID core.RunID, snap *core.Sna
 		return fmt.Errorf("run %s: RUN_STARTED has no config", runID)
 	}
 	rc := p.RunConfig
+	llm := core.LLMClientConfig{Provider: rc.LLMProvider, BaseURL: cmp.Or(rc.LLMBaseURL, s.config.LLMBaseURL),
+		Model: cmp.Or(rc.LLMModel, s.config.LLMModel), Timeout: 120 * time.Second}
+	if err := s.restoreRunSecret(ctx, runID, &llm); err != nil {
+		return fmt.Errorf("run %s: %w", runID, err)
+	}
 	loop, err := s.newLoop(loopParams{
 		workspace: cmp.Or(rc.WorkspaceRoot, s.config.WorkspaceRoot), mode: rc.Mode, maxSteps: cmp.Or(rc.MaxSteps, 50),
-		llm: core.LLMClientConfig{Provider: rc.LLMProvider, BaseURL: cmp.Or(rc.LLMBaseURL, s.config.LLMBaseURL),
-			Model: cmp.Or(rc.LLMModel, s.config.LLMModel), Timeout: 120 * time.Second},
+		llm:           llm,
 		toolBridgeURL: rc.ToolBridgeURL,
 	})
 	if err != nil {
@@ -1304,6 +1339,30 @@ func (s *Server) resumeRun(ctx context.Context, runID core.RunID, snap *core.Sna
 	}
 	_, err = loop.Resume(ctx, runID, snap)
 	return err
+}
+
+// restoreRunSecret is the vault half of resume (spec C.2.5): the journaled
+// config is immutable, the api key is not. A run that started keyed has a
+// run_secrets row — a live row injects the key into the rebuilt LLM client, a
+// revoked row refuses the attempt with a clear error (no auth retry), and an
+// absent row (local backends) resumes exactly as before the vault.
+func (s *Server) restoreRunSecret(ctx context.Context, runID core.RunID, llm *core.LLMClientConfig) error {
+	if s.vault == nil {
+		return nil
+	}
+	switch st, err := s.vault.SecretState(ctx, runID, core.VaultKeyLLMAPIKey); {
+	case err != nil:
+		return fmt.Errorf("read secrets vault: %w", err)
+	case st == core.SecretRevoked:
+		return fmt.Errorf("resume refused: %s was revoked (re-store the key to start a fresh attempt)", core.VaultKeyLLMAPIKey)
+	case st == core.SecretLive:
+		secrets, err := s.vault.LoadSecrets(ctx, runID)
+		if err != nil {
+			return fmt.Errorf("load secrets vault: %w", err)
+		}
+		llm.APIKey = secrets[core.VaultKeyLLMAPIKey]
+	}
+	return nil
 }
 
 // RunPrompt starts one AUTO-mode run from the CLI and streams its journal to out.

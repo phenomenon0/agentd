@@ -128,6 +128,36 @@ func main() {
 	}
 	config.Token = os.Getenv("AGENTD_TOKEN")
 
+	// Secrets vault wrap key (gap-close spec C.2.3): inline material in
+	// AGENTD_WRAP_KEY, else a mounted key file (AGENTD_WRAP_KEY_FILE or
+	// --wrap-key-file) — the same env-carried pattern AGENTD_TOKEN uses above.
+	// No key configured = vault disabled: SaveSecret fails with a clear error
+	// rather than minting an ephemeral key that a resume on another node could
+	// not recover. --wrap-key-file is pulled out of args first so it may sit
+	// before or after the subcommand without confusing command dispatch.
+	args := os.Args[1:]
+	wrapKeyFile := ""
+	for i := 0; i < len(args); {
+		switch {
+		case args[i] == "--wrap-key-file" && i+1 < len(args):
+			wrapKeyFile = args[i+1]
+			args = append(args[:i], args[i+2:]...)
+		case strings.HasPrefix(args[i], "--wrap-key-file="):
+			wrapKeyFile = strings.TrimPrefix(args[i], "--wrap-key-file=")
+			args = append(args[:i], args[i+1:]...)
+		default:
+			i++
+		}
+	}
+	switch {
+	case os.Getenv("AGENTD_WRAP_KEY") != "":
+		config.WrapKey = []byte(os.Getenv("AGENTD_WRAP_KEY"))
+	case os.Getenv("AGENTD_WRAP_KEY_FILE") != "":
+		config.WrapKey = mustReadWrapKeyFile(os.Getenv("AGENTD_WRAP_KEY_FILE"))
+	case wrapKeyFile != "":
+		config.WrapKey = mustReadWrapKeyFile(wrapKeyFile)
+	}
+
 	// Resolve workspace path
 	if config.WorkspaceRoot == "." {
 		wd, err := os.Getwd()
@@ -137,7 +167,6 @@ func main() {
 		config.WorkspaceRoot = wd
 	}
 
-	args := os.Args[1:]
 	cmd := "serve"
 	if len(args) > 0 {
 		cmd, args = args[0], args[1:]
@@ -198,4 +227,20 @@ func main() {
 	default:
 		log.Fatalf("unknown command %q (serve|run|resume|approve|reject|runs)", cmd)
 	}
+}
+
+// mustReadWrapKeyFile reads run_secrets wrapping-key material from a file,
+// trimming the trailing newline (gap-close spec C.2.3). Fatal on error: an
+// explicitly configured key that cannot be read must stop startup loudly,
+// never silently disable the vault.
+func mustReadWrapKeyFile(path string) []byte {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		log.Fatalf("wrap key file %s: %v", path, err)
+	}
+	material := strings.TrimSpace(string(data))
+	if material == "" {
+		log.Fatalf("wrap key file %s is empty", path)
+	}
+	return []byte(material)
 }

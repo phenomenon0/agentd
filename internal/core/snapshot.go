@@ -89,6 +89,11 @@ func MarshalSnapshot(snap *Snapshot) ([]byte, int, error) {
 		return nil, 0, fmt.Errorf("marshal snapshot: %w", err)
 	}
 
+	// Secrets never survive in snapshot bytes either: redact between marshal
+	// and compress, with the same rules Append applies to event payloads
+	// (spec C.2.7 — messages can carry tool outputs, and this blob is durable).
+	raw = redactJSON(raw)
+
 	// Compress with gzip
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)

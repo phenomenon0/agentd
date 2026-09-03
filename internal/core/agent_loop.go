@@ -64,6 +64,25 @@ type AgentLoopConfig struct {
 
 	// Tools available to the run (built-ins; bridge tools are added when ToolBridgeURL is set)
 	Tools *Registry `json:"-"`
+
+	// WorkspaceSync is an optional host observer called after a tool call has
+	// executed successfully and BEFORE its completed result is journaled. A
+	// host that embeds the runtime to make a run's workspace durable as an
+	// object set (fabric BLUEPRINT §17 row 5, gap-close spec D.2) uses it to
+	// mirror the workspace: walk the root, content-address changed bytes and
+	// journal a manifest row under the same fenced append path the run events
+	// ride. Journaling the manifest BEFORE the tool's completed row is what
+	// makes "the tool completed durably" imply "its workspace effects are
+	// durable": a resumed attempt can always materialize the files a completed
+	// tool wrote. The observer must return an error when the effects could not
+	// be made durable; the loop then journals the tool as failed (never as
+	// completed) so recovery re-runs or parks it instead of losing the write.
+	//
+	// Nil (agentd's own mode) is today's behavior: the loop never calls it.
+	// ctx is the executing tool call's context — a child of the run's, so it
+	// is cancelled when the run's lease or step dies, and the observer's own
+	// journal appends fail exactly when the run's do.
+	WorkspaceSync func(ctx context.Context) error `json:"-"`
 }
 
 // DefaultAgentLoopConfig returns sensible defaults
@@ -575,6 +594,24 @@ func (a *AgentLoop) executeToolCall(ctx context.Context, toolCall ToolCall) (str
 		a.emitToolResultWithDedupe(toolCallID, toolName, dedupeKey,
 			map[string]any{"error": err.Error()}, duration, true)
 		return "", err
+	}
+
+	// Workspace object-set mirror (spec D.2): BEFORE the completed row is
+	// journaled, ask the host to make the tool's workspace effects durable. A
+	// durable TOOL_CALL_COMPLETED then implies a durable manifest. If the
+	// mirror cannot make the effects durable (CAS or journal append failure),
+	// the tool is journaled as FAILED — never completed — so recovery re-runs
+	// it (idempotent) or parks it (non-idempotent) instead of a resumed run
+	// believing a completed tool whose files vanished with the dead node.
+	if a.config.WorkspaceSync != nil {
+		if serr := a.config.WorkspaceSync(ctx); serr != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err() // interrupted mid-mirror: recovery decides
+			}
+			a.emitToolResultWithDedupe(toolCallID, toolName, dedupeKey,
+				map[string]any{"error": "workspace effects not durable: " + serr.Error()}, duration, true)
+			return "", fmt.Errorf("workspace effects not durable: %w", serr)
+		}
 	}
 
 	a.emitToolResultWithDedupe(toolCallID, toolName, dedupeKey, result, duration, false)

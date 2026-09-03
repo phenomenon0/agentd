@@ -53,6 +53,18 @@ type (
 
 	RunStore      = core.RunStore
 	RunEventStore = core.RunEventStore
+
+	// Secrets vault surface (gap-close spec C.2): the same interface a
+	// SQLite-less / ledger-backed store implements against its own
+	// run_secrets table, so no SQLite-only semantic leaks through the facade.
+	SecretStore = core.SecretStore
+	SecretState = core.SecretState
+
+	// VaultCrypto is the run_secrets wire format itself. A host with its own
+	// vault home (fabric's ledger vault) seals and opens through this rather
+	// than re-deriving the format: the two homes must decrypt each other's
+	// rows, so there is exactly one implementation and no hand-kept copy.
+	VaultCrypto = core.VaultCrypto
 )
 
 // Run constants the host needs to read a run's state and drive recovery.
@@ -80,6 +92,19 @@ const (
 	RiskSafe = core.RiskSafe
 )
 
+// Secrets-vault names a host shares with agentd: the key_name agentd writes
+// for the LLM api key at start, and the per-row states the resume path reads.
+const (
+	VaultKeyLLMAPIKey = core.VaultKeyLLMAPIKey
+	SecretAbsent      = core.SecretAbsent
+	SecretLive        = core.SecretLive
+	SecretRevoked     = core.SecretRevoked
+)
+
+// ErrVaultDisabled is what a vault-less Seal/SaveSecret returns; a host
+// matches it with errors.Is to tell "no wrap key mounted" from a real fault.
+var ErrVaultDisabled = core.ErrVaultDisabled
+
 // The run handler signature RecoveryService calls when a run is ready to
 // resume (the host rebuilds the loop and calls Resume).
 type RunHandler = func(ctx context.Context, runID RunID, snapshot *Snapshot, afterSeq uint64) error
@@ -91,6 +116,23 @@ type RunHandler = func(ctx context.Context, runID RunID, snapshot *Snapshot, aft
 // ledger instead.
 func NewSQLiteRunEventStoreDefault(dbPath string) (*SQLiteRunEventStore, error) {
 	return core.NewSQLiteRunEventStoreDefault(dbPath)
+}
+
+// NewVaultCrypto binds the vault format to wrapping-key material of any
+// length (spec C.2.3). Empty material returns nil — a disabled vault, whose
+// Seal fails closed with ErrVaultDisabled.
+func NewVaultCrypto(material []byte) *VaultCrypto {
+	return core.NewVaultCrypto(material)
+}
+
+// NewSQLiteRunEventStoreWithWrapKey opens the local SQLite journal with the
+// run_secrets vault enabled under the given wrapping-key material (spec C.2.3;
+// agentd standalone: AGENTD_WRAP_KEY / a mounted key file). Pass nil for a
+// vault-less store, where SaveSecret fails closed with ErrVaultDisabled.
+func NewSQLiteRunEventStoreWithWrapKey(dbPath string, wrapKey []byte) (*SQLiteRunEventStore, error) {
+	cfg := core.DefaultSQLiteStoreConfig(dbPath)
+	cfg.WrapKey = wrapKey
+	return core.NewSQLiteRunEventStore(cfg)
 }
 
 // NewAgentLoop builds one run's loop over the given store.
