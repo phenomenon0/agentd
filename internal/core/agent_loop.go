@@ -111,7 +111,7 @@ type AgentLoop struct {
 	config AgentLoopConfig
 	llm    *LLMClient
 	policy *PolicyEngine
-	store  *SQLiteRunEventStore
+	store  RunStore
 	runLog *RunLog
 
 	// 8-hour runtime support
@@ -128,7 +128,7 @@ type AgentLoop struct {
 // NewAgentLoop creates a new agent loop
 func NewAgentLoop(
 	config AgentLoopConfig,
-	store *SQLiteRunEventStore,
+	store RunStore,
 ) (*AgentLoop, error) {
 	// Create LLM client
 	llm := NewLLMClient(config.LLM)

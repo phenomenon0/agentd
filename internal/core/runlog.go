@@ -192,6 +192,31 @@ type RunEventStore interface {
 	Close() error
 }
 
+// RunStore is the durable surface an agent runtime needs from its journal:
+// the event stream (RunEventStore) plus the run-row, lease, dedupe, tail and
+// snapshot operations the loop, recovery and server call. SQLiteRunEventStore
+// implements it today; a ledger-backed store — agentd on fabric, fabric
+// BLUEPRINT §17 row 5, NORTHSTAR.md — implements the same surface against the
+// fabric's task ledger, which is why no SQLite-only semantic may leak into
+// it: a store that cannot answer GetEventByDedupeKey cannot replay, one that
+// cannot lease cannot fence.
+type RunStore interface {
+	RunEventStore
+	TailChannel(ctx context.Context, runID RunID, fromSeq uint64, pollInterval time.Duration) <-chan *RunEvent
+	GetRunStatus(runID RunID) (string, error)
+	ListRuns(status string, limit int) ([]RunID, error)
+	TryAcquireLease(ctx context.Context, runID RunID, owner string, duration time.Duration) (bool, error)
+	ExtendLease(ctx context.Context, runID RunID, owner string, duration time.Duration) error
+	ReleaseLease(ctx context.Context, runID RunID, owner string) error
+	FindRecoverableRuns(ctx context.Context) ([]RunID, error)
+	GetRunInfo(ctx context.Context, runID RunID) (*RunInfo, error)
+	UpdateRunProgress(ctx context.Context, runID RunID, step int, status *RunStatus, waitingReason, lastError *string) error
+	SetRunStatus(ctx context.Context, runID RunID, status RunStatus, waitingReason, lastError string) error
+	SaveSnapshot(ctx context.Context, runID RunID, seq uint64, schemaVersion int, codec string, blob []byte) error
+	LoadLatestSnapshot(ctx context.Context, runID RunID) (seq uint64, schemaVersion int, codec string, blob []byte, err error)
+	GetEventByDedupeKey(ctx context.Context, runID RunID, dedupeKey string) (*RunEvent, error)
+}
+
 // NewRunLog creates a new run log
 func NewRunLog(store RunEventStore) *RunLog {
 	return &RunLog{

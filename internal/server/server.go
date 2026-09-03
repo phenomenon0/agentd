@@ -74,7 +74,7 @@ const Version = "0.1.0-m3"
 
 type Server struct {
 	config   ServerConfig
-	store    *core.SQLiteRunEventStore
+	store    core.RunStore
 	runLog   *core.RunLog // server-side journal writes (RUN_CANCELLED)
 	recovery *core.RecoveryService
 	workerID string

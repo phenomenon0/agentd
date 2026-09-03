@@ -74,7 +74,7 @@ func DefaultRecoveryConfig() RecoveryConfig {
 // RecoveryService manages automatic run recovery
 type RecoveryService struct {
 	config     RecoveryConfig
-	store      *SQLiteRunEventStore
+	store      RunStore
 	checkpoint *CheckpointManager
 
 	// Callbacks for run execution
@@ -88,7 +88,7 @@ type RecoveryService struct {
 }
 
 // NewRecoveryService creates a new recovery service
-func NewRecoveryService(store *SQLiteRunEventStore, checkpoint *CheckpointManager, config RecoveryConfig) *RecoveryService {
+func NewRecoveryService(store RunStore, checkpoint *CheckpointManager, config RecoveryConfig) *RecoveryService {
 	if config.WorkerID == "" {
 		config.WorkerID = uuid.New().String()
 	}

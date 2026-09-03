@@ -158,7 +158,7 @@ func DefaultCheckpointConfig() CheckpointConfig {
 // CheckpointManager handles periodic state snapshots
 type CheckpointManager struct {
 	config CheckpointConfig
-	store  *SQLiteRunEventStore
+	store  RunStore
 
 	mu              sync.Mutex
 	lastCheckpoint  time.Time
@@ -167,7 +167,7 @@ type CheckpointManager struct {
 }
 
 // NewCheckpointManager creates a new checkpoint manager
-func NewCheckpointManager(store *SQLiteRunEventStore, config CheckpointConfig) *CheckpointManager {
+func NewCheckpointManager(store RunStore, config CheckpointConfig) *CheckpointManager {
 	return &CheckpointManager{
 		config: config,
 		store:  store,
