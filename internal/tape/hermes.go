@@ -90,6 +90,10 @@ func ImportHermes(ctx context.Context, dbPath, baseURL string, opt HermesOptions
 			events = append(events, Event{Type: "RUN_COMPLETED", DedupeKey: "hermes:end",
 				TS: secToMS(s.ended), Payload: map[string]any{"reason": s.endReason}})
 		}
+		// 143 of 208 hermes sessions carry no ended_at, so the branch above left
+		// them open. hermes posts directly rather than through postAll, so it
+		// needs the same close.
+		events = closeHarvested(events)
 
 		for chunk := range chunks(events, MaxEvents) {
 			res, err := Post(ctx, baseURL, Batch{

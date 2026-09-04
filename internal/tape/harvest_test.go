@@ -409,3 +409,49 @@ func TestCodexTurnCostsAreCounterIncrements(t *testing.T) {
 		t.Errorf("billed per turn = %v, want %v", billedPerTurn, want)
 	}
 }
+
+// A harvested run must never be left claiming to be running.
+//
+// Append (runlog_sqlite.go) writes runs.ended_at and clears status='running'
+// only when it sees RUN_COMPLETED/FAILED/CANCELLED. A session transcript has no
+// such record -- it just stops -- so five of the six harvesters closed nothing,
+// and the live corpus reported 2 939 of 3 004 runs still RUNNING with no
+// duration on any of them. The lie is silent: every query still returns rows,
+// they are just about a fleet of agents that finished months ago.
+//
+// This guards the shape, not the count: the close is synthetic, so it must be
+// dated to the transcript's own last event rather than to import time, and it
+// must never overwrite an outcome the source actually stated.
+func TestAHarvestedRunAlwaysSaysItEnded(t *testing.T) {
+	open := []Event{
+		{Type: "RUN_STARTED", TS: 1000},
+		{Type: "TOOL_CALL_COMPLETED", TS: 5000},
+	}
+	got := closeHarvested(open)
+	if len(got) != 3 || got[2].Type != "RUN_COMPLETED" {
+		t.Fatalf("a transcript with no outcome produced %s, want a trailing RUN_COMPLETED", types(got))
+	}
+	if got[2].TS != 5000 {
+		t.Errorf("the close is dated %d, want the last event's 5000: a run imported today "+
+			"must not be backdated to today", got[2].TS)
+	}
+
+	// The source's own outcome wins. Inventing "completed" over a stated
+	// failure is the one way this helper could corrupt a grade.
+	for _, stated := range []string{"RUN_FAILED", "RUN_CANCELLED", "RUN_COMPLETED"} {
+		src := []Event{{Type: "RUN_STARTED", TS: 1}, {Type: stated, TS: 2}}
+		if got := closeHarvested(src); len(got) != 2 {
+			t.Errorf("a transcript that already ended in %s got a second outcome: %s", stated, types(got))
+		}
+	}
+
+	// Re-importing the same transcript must not mint a second close.
+	if a, b := closeHarvested(open), closeHarvested(open); a[2].DedupeKey != b[2].DedupeKey {
+		t.Errorf("the close is not idempotent: %q vs %q", a[2].DedupeKey, b[2].DedupeKey)
+	}
+
+	// Every harvester's own mapper output is subject to the same rule.
+	if got := closeHarvested(allSampleEvents(t)); !terminal(got[len(got)-1].Type) {
+		t.Errorf("real mapper output still ends open, on %s", got[len(got)-1].Type)
+	}
+}

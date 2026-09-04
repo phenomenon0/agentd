@@ -1245,6 +1245,14 @@ func mapToAGUI(event *core.RunEvent) map[string]any {
 	case core.RunEventTextMessageEnd:
 		base["type"] = "TextMessageEnd"
 		base["messageId"] = payload.MessageID
+	case core.RunEventStepStarted:
+		base["type"] = "StepStarted"
+		base["stepIndex"] = payload.StepIndex
+		base["description"] = payload.StepDescription
+	case core.RunEventStepCompleted, core.RunEventStepFailed:
+		base["type"] = "StepFinished"
+		base["stepIndex"] = payload.StepIndex
+		base["success"] = event.Type == core.RunEventStepCompleted
 	case core.RunEventArtifactCreated:
 		base["type"] = "ArtifactCreated"
 		base["artifactId"] = payload.ArtifactID
@@ -1253,7 +1261,9 @@ func mapToAGUI(event *core.RunEvent) map[string]any {
 		base["name"] = payload.Name
 		base["mimeType"] = payload.MimeType
 	default:
-		return nil // STEP_*, LLM_CALL_*, RUN_RESUMED, CHECKPOINT_*, …: journal-only
+		return nil // LLM_CALL_*, RUN_RESUMED, CHECKPOINT_*, FILE_*, …: journal-only.
+		// FILE_WRITTEN/PATCH_APPLIED deliberately stay here: EmitFileOperation has
+		// zero callers, so mapping them would ship a case nothing can reach.
 	}
 	return base
 }

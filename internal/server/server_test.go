@@ -22,6 +22,7 @@ var deckWhitelist = map[string]bool{
 	"RunStarted": true, "LLMResolved": true, "TextMessageStart": true, "TextMessageContent": true,
 	"TextMessageEnd": true, "ToolCallStart": true, "ToolCallArgs": true, "ToolCallResult": true,
 	"InterruptRequested": true, "InterruptResolved": true, "ArtifactCreated": true,
+	"StepStarted": true, "StepFinished": true,
 	"RunFinished": true, "RunError": true,
 }
 

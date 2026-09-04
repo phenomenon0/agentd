@@ -54,9 +54,55 @@ func scanJSONL(r io.Reader, fn func(n int, raw []byte)) (skipped int, err error)
 	return skipped, sc.Err()
 }
 
+// terminal reports whether a harvested run already says how it ended.
+// Append (runlog_sqlite.go) sets runs.ended_at and clears status='running'
+// only on one of these, so a batch without one leaves the run open forever.
+func terminal(t string) bool {
+	return t == "RUN_COMPLETED" || t == "RUN_FAILED" || t == "RUN_CANCELLED"
+}
+
+// closeHarvested appends a terminal event when the source transcript has none.
+//
+// A session log does not end with a record saying "and then it ended" -- it
+// just stops. Five of the six harvesters therefore never closed a single run,
+// which is why the corpus reported 2 939 of 3 004 runs still RUNNING and had
+// no duration on any of them. The close is dated to the last event actually
+// seen, not to import time, so a run imported months later is not backdated
+// to today.
+//
+// ponytail: a session still being written gets closed at its current tail. The
+// dedupe key carries that timestamp, so the next harvest of a grown session
+// appends a later RUN_COMPLETED and Append's UPDATE moves ended_at forward.
+// The ceiling that buys: one extra RUN_COMPLETED row per harvest of a live
+// session, so counting those events over-counts finished runs. Read
+// runs.ended_at instead -- it holds the newest close, which is the true one.
+// Key it stably to collapse them only if you accept a live session frozen at
+// its first harvest's tail, which is a corpus that lies about durations.
+func closeHarvested(events []Event) []Event {
+	if len(events) == 0 {
+		return events
+	}
+	for _, e := range events {
+		if terminal(e.Type) {
+			return events
+		}
+	}
+	last := events[len(events)-1].TS
+	if last == 0 {
+		last = nowMS()
+	}
+	return append(events, Event{
+		Type:      "RUN_COMPLETED",
+		TS:        last,
+		DedupeKey: fmt.Sprintf("tape:end:%d", last),
+		Payload:   map[string]any{"reason": "transcript ended"},
+	})
+}
+
 // postAll sends one run's events, chunked by both count and bytes, shrinking
 // any single event that would not fit on its own.
 func postAll(ctx context.Context, baseURL, runID, harness string, events []Event) (appended, dupes int, err error) {
+	events = closeHarvested(events)
 	batch := make([]Event, 0, MaxEvents)
 	size := 0
 	flush := func() error {
