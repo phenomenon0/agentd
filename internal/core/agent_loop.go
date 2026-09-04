@@ -34,6 +34,10 @@ type AgentLoopConfig struct {
 
 	// LLM configuration
 	LLM LLMClientConfig `json:"llm"`
+	// Completer optionally supplies the tool-call-capable chat transport. When
+	// nil, NewAgentLoop constructs the standalone OpenAI-compatible HTTP
+	// LLMClient from LLM, preserving the existing configuration-only behavior.
+	Completer ChatCompleter `json:"-"`
 
 	// Execution mode
 	Mode AgentMode `json:"mode"`
@@ -129,7 +133,7 @@ Mode: {{.Mode}}
 // AgentLoop orchestrates the LLM-driven execution loop
 type AgentLoop struct {
 	config AgentLoopConfig
-	llm    *LLMClient
+	llm    ChatCompleter
 	policy *PolicyEngine
 	store  RunStore
 	runLog *RunLog
@@ -166,8 +170,12 @@ func NewAgentLoop(
 	config AgentLoopConfig,
 	store RunStore,
 ) (*AgentLoop, error) {
-	// Create LLM client
-	llm := NewLLMClient(config.LLM)
+	// An embedding host may route turns through a non-HTTP completer. Keep the
+	// config-built HTTP client as the standalone compatibility fallback.
+	llm := config.Completer
+	if llm == nil {
+		llm = NewLLMClient(config.LLM)
+	}
 
 	// Create policy engine
 	policy := NewPolicyEngine()

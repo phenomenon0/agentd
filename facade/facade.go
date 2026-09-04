@@ -22,25 +22,31 @@ import (
 // ---- types: the wire shapes of a run -------------------------------------
 
 type (
-	RunID           = core.RunID
-	RunEvent        = core.RunEvent
-	RunEventType    = core.RunEventType
-	RunEventPayload = core.RunEventPayload
-	RunStatus       = core.RunStatus
-	RunInfo         = core.RunInfo
-	RunConfig       = core.RunConfig
-	RunResult       = core.RunResult
-	Snapshot        = core.Snapshot
-	ChatMessage     = core.ChatMessage
-	ToolCall        = core.ToolCall
-	FunctionCall    = core.FunctionCall
-	Tool            = core.Tool
-	AgentMode       = core.AgentMode
-	ToolRisk        = core.ToolRisk
-	MsgID           = core.MsgID
-	AgentID         = core.AgentID
-	ConvID          = core.ConvID
-	ToolID          = core.ToolID
+	RunID                  = core.RunID
+	RunEvent               = core.RunEvent
+	RunEventType           = core.RunEventType
+	RunEventPayload        = core.RunEventPayload
+	RunStatus              = core.RunStatus
+	RunInfo                = core.RunInfo
+	RunConfig              = core.RunConfig
+	RunResult              = core.RunResult
+	Snapshot               = core.Snapshot
+	ChatMessage            = core.ChatMessage
+	ToolCall               = core.ToolCall
+	FunctionCall           = core.FunctionCall
+	ToolDef                = core.ToolDef
+	ToolFunctionDef        = core.ToolFunctionDef
+	ChatCompleter          = core.ChatCompleter
+	ChatCompletionResponse = core.ChatCompletionResponse
+	Choice                 = core.Choice
+	Usage                  = core.Usage
+	Tool                   = core.Tool
+	AgentMode              = core.AgentMode
+	ToolRisk               = core.ToolRisk
+	MsgID                  = core.MsgID
+	AgentID                = core.AgentID
+	ConvID                 = core.ConvID
+	ToolID                 = core.ToolID
 
 	AgentLoop           = core.AgentLoop
 	AgentLoopConfig     = core.AgentLoopConfig

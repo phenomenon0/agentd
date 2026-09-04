@@ -21,6 +21,7 @@ type faultRunStore struct {
 	dedupeFault error
 	saveFault   error
 	extendFault error
+	extendWhen  func() error
 }
 
 func (s *faultRunStore) Append(event *RunEvent) error {
@@ -47,6 +48,11 @@ func (s *faultRunStore) SaveSnapshot(ctx context.Context, runID RunID, seq uint6
 }
 
 func (s *faultRunStore) ExtendLease(ctx context.Context, runID RunID, owner string, duration time.Duration) error {
+	if s.extendWhen != nil {
+		if err := s.extendWhen(); err != nil {
+			return err
+		}
+	}
 	if s.extendFault != nil {
 		return s.extendFault
 	}
@@ -172,23 +178,18 @@ func TestFreshExecutionStopsWhenLeaseHeartbeatFails(t *testing.T) {
 	base := newFaultStore(t)
 	leaseDown := errors.New("lease ledger unavailable")
 	var toolStarted atomic.Int32
-	store := &faultRunStore{RunStore: base}
-	store.extendFault = nil
+	store := &faultRunStore{RunStore: base, extendWhen: func() error {
+		if toolStarted.Load() != 0 {
+			return leaseDown
+		}
+		return nil
+	}}
 	hold := Tool{Name: "hold", Description: "wait for cancellation", Parameters: map[string]any{"type": "object"}, Risk: RiskSafe, Idempotent: true,
 		Run: func(ctx context.Context, _ map[string]any) (string, error) {
 			toolStarted.Add(1)
 			<-ctx.Done()
 			return "", ctx.Err()
 		}}
-	store.extendFault = nil
-	// Let renewal succeed until there is real work to fence; this proves the
-	// active tool receives cancellation rather than merely testing startup.
-	storeExtend := func(ctx context.Context, runID RunID, owner string, duration time.Duration) error {
-		if toolStarted.Load() != 0 {
-			return leaseDown
-		}
-		return base.ExtendLease(ctx, runID, owner, duration)
-	}
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(ChatCompletionResponse{Model: "fault", Choices: []Choice{{
 			Message:      ChatMessage{Role: "assistant", ToolCalls: []ToolCall{{ID: "hold-1", Type: "function", Function: FunctionCall{Name: "hold", Arguments: "{}"}}}},

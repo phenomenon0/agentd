@@ -49,6 +49,22 @@ type LLMClient struct {
 	httpClient *http.Client
 }
 
+// ChatCompleter is the loop's tool-call-capable LLM boundary. Hosts that
+// delegate a turn to another runtime (for example, a durable Fabric child
+// task) implement this interface; standalone agentd leaves it nil and uses
+// LLMClient's OpenAI-compatible HTTP implementation instead.
+//
+// The interface intentionally matches the loop's actual call shape rather
+// than exposing HTTP-oriented helpers such as health checks or simple text
+// completion. Tool definitions and full responses (including tool calls,
+// finish reason, usage, and reasoning content) must cross this boundary
+// without being flattened into text.
+type ChatCompleter interface {
+	CompletionWithTools(ctx context.Context, messages []ChatMessage, tools []ToolDef) (*ChatCompletionResponse, error)
+}
+
+var _ ChatCompleter = (*LLMClient)(nil)
+
 // NewLLMClient creates a new LLM client
 func NewLLMClient(config LLMClientConfig) *LLMClient {
 	return &LLMClient{
