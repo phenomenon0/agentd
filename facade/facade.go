@@ -157,9 +157,22 @@ func DefaultCheckpointConfig() CheckpointConfig { return core.DefaultCheckpointC
 // tool list, prefix-cache friendly).
 func NewRegistry(ts ...Tool) *core.Registry { return core.NewRegistry(ts...) }
 
-// Builtins returns agentd's built-in tool set (workspace, web, bash, ...).
-func Builtins(wsRoot string) []Tool {
-	return tools.Builtins(nil)
+// Builtins returns agentd's built-in tool set (workspace, web, bash, ...),
+// jailed to wsRoot.
+//
+// It returns an error rather than a bare slice because the jail is the whole
+// point: tools.Builtins(nil) yields the same tool *names* with no workspace
+// behind them, which is what internal/server passes to RecoveryService (names
+// only; it never runs one). Handed to a host that does run them, every file
+// tool dereferences ws.Root and panics. A host outside this module cannot
+// build a core.Workspace itself — internal/ is closed to it — so this is the
+// only door, and it has to open onto the jailed set or none.
+func Builtins(wsRoot string) ([]Tool, error) {
+	ws, err := core.NewWorkspace(core.DefaultWorkspaceConfig(wsRoot))
+	if err != nil {
+		return nil, err
+	}
+	return tools.Builtins(ws), nil
 }
 
 // ---- the loop's own methods the host calls (opaque handle) -----------------
