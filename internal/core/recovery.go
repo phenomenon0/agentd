@@ -326,34 +326,52 @@ func (rs *RecoveryService) recoverRun(ctx context.Context, runID RunID) error {
 		runCtx, runCancel := context.WithCancel(ctx)
 		defer runCancel()
 
-		// Start heartbeat
-		go rs.heartbeatLoop(runCtx, runID)
+		// A failed renewal fences this worker. Cancel the handler immediately and
+		// preserve the cause so it cannot be mistaken for a normal shutdown.
+		leaseLost := make(chan error, 1)
+		go func() {
+			if err := rs.heartbeatLoop(runCtx, runID); err != nil {
+				leaseLost <- err
+				runCancel()
+			}
+		}()
 
 		// Execute the run; ctx cancellation is an interruption, not a failure
 		if err := rs.onRunReady(runCtx, runID, snapshot, afterSeq); err != nil {
+			select {
+			case leaseErr := <-leaseLost:
+				return leaseErr
+			default:
+			}
 			if errors.Is(err, context.Canceled) {
 				return err
 			}
 			rs.store.SetRunStatus(ctx, runID, RunStatusFailed, "", err.Error())
 			return err
 		}
+		select {
+		case leaseErr := <-leaseLost:
+			return leaseErr
+		default:
+		}
 	}
 
 	return nil
 }
 
-// heartbeatLoop extends the lease periodically
-func (rs *RecoveryService) heartbeatLoop(ctx context.Context, runID RunID) {
+// heartbeatLoop extends the lease periodically. Its error is returned to the
+// foreground recovery owner, which must stop rather than continue unfenced.
+func (rs *RecoveryService) heartbeatLoop(ctx context.Context, runID RunID) error {
 	ticker := time.NewTicker(rs.config.HeartbeatInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-ticker.C:
-			if err := rs.store.ExtendLease(ctx, runID, rs.config.WorkerID, rs.config.LeaseDuration); err != nil {
-				return // Lost lease
+			if err := rs.store.ExtendLease(context.Background(), runID, rs.config.WorkerID, rs.config.LeaseDuration); err != nil {
+				return fmt.Errorf("%w: %v", ErrLeaseLost, err)
 			}
 		}
 	}

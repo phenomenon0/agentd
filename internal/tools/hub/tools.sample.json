@@ -1,0 +1,7 @@
+[
+  {"type":"function","function":{"name":"duma_discover","description":"Multi-source scholarly/model/news/dataset discovery across DUMA's source registry. Returns candidates (URL+title) — retrieval, not verified evidence.","parameters":{"type":"object","properties":{"query":{"type":"string"},"sources":{"type":"string"}},"required":["query"]}}},
+  {"type":"function","function":{"name":"duma_research","description":"Start a DUMA verified-research run (claims -> evidence -> report) in the background. Returns a task id; poll with duma_research_status.","parameters":{"type":"object","properties":{"brief":{"type":"string"},"loop":{"type":"boolean"}},"required":["brief"]}}},
+  {"type":"function","function":{"name":"corpus_search","description":"Retrieve chunk candidates from the local Mini-Exa corpus engine (:8099).","parameters":{"type":"object","properties":{"query":{"type":"string"},"top_k":{"type":"integer"}},"required":["query"]}}},
+  {"type":"function","function":{"name":"deepdata_search","description":"Vector search against DeepData (base configurable).","parameters":{"type":"object","properties":{"query":{"type":"string"},"top_k":{"type":"integer"},"base":{"type":"string"}},"required":["query"]}}},
+  {"type":"function","function":{"name":"dsh_agent","description":"Run one full DeepSeek Harness agent session (multi-provider routing, subagents). Expensive.","parameters":{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}}}
+]

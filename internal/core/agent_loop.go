@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -142,7 +143,23 @@ type AgentLoop struct {
 	messages    []ChatMessage
 	step        int
 	stepMsgBase int // len(messages) before the current step's assistant msg; suspend snapshots roll back to it
+
+	// Lease loss is a fencing failure, not a background-health signal. Keep the
+	// first error so every interrupted operation can return the same durable,
+	// reviewable cause instead of mistaking it for a caller cancellation.
+	leaseMu                sync.RWMutex
+	leaseErr               error
+	leaseDuration          time.Duration
+	leaseHeartbeatInterval time.Duration
 }
+
+// ErrLeaseLost means this worker can no longer prove it owns the run. Callers
+// must leave the run resumable; continuing could duplicate a tool side effect.
+var ErrLeaseLost = errors.New("run lease heartbeat failed; execution stopped")
+
+// ErrToolOutcomeUnknown means a tool may have produced effects but its terminal
+// outcome was not durably recorded. A non-idempotent call is parked for review.
+var ErrToolOutcomeUnknown = errors.New("tool outcome was not durably journaled; review required")
 
 // NewAgentLoop creates a new agent loop
 func NewAgentLoop(
@@ -171,14 +188,16 @@ func NewAgentLoop(
 	checkpoint := NewCheckpointManager(store, checkpointConfig)
 
 	a := &AgentLoop{
-		config:     config,
-		llm:        llm,
-		policy:     policy,
-		store:      store,
-		runLog:     runLog,
-		checkpoint: checkpoint,
-		workerID:   uuid.New().String(),
-		messages:   make([]ChatMessage, 0),
+		config:                 config,
+		llm:                    llm,
+		policy:                 policy,
+		store:                  store,
+		runLog:                 runLog,
+		checkpoint:             checkpoint,
+		workerID:               uuid.New().String(),
+		messages:               make([]ChatMessage, 0),
+		leaseDuration:          30 * time.Second,
+		leaseHeartbeatInterval: 10 * time.Second,
 	}
 	if config.ToolBridgeURL != "" {
 		a.registerBridgeTools()
@@ -238,7 +257,7 @@ func (a *AgentLoop) RunWithMessages(ctx context.Context, messages []ChatMessage,
 	}
 	a.emitPlacement("pinned")
 
-	acquired, err := a.store.TryAcquireLease(ctx, a.runID, a.workerID, 30*time.Second)
+	acquired, err := a.store.TryAcquireLease(ctx, a.runID, a.workerID, a.leaseDuration)
 	if err != nil {
 		return nil, fmt.Errorf("failed to acquire lease: %w", err)
 	}
@@ -247,9 +266,12 @@ func (a *AgentLoop) RunWithMessages(ctx context.Context, messages []ChatMessage,
 	}
 	defer a.store.ReleaseLease(context.Background(), a.runID, a.workerID)
 
-	heartbeatCtx, heartbeatCancel := context.WithCancel(ctx)
+	executionCtx, executionCancel := context.WithCancel(ctx)
+	a.clearLeaseFailure()
+	heartbeatCtx, heartbeatCancel := context.WithCancel(executionCtx)
 	defer heartbeatCancel()
-	go a.heartbeatLoop(heartbeatCtx, a.runID)
+	defer executionCancel()
+	go a.heartbeatLoop(heartbeatCtx, a.runID, executionCancel)
 
 	// Initialize messages with system prompt + provided history
 	a.messages = []ChatMessage{{Role: "system", Content: a.buildSystemPrompt()}}
@@ -259,9 +281,9 @@ func (a *AgentLoop) RunWithMessages(ctx context.Context, messages []ChatMessage,
 		}
 	}
 	// Step-0 snapshot: a crash at any point has something to resume from
-	a.checkpointIfNeeded(ctx, true)
+	a.checkpointIfNeeded(executionCtx, true)
 
-	return a.loop(ctx)
+	return a.loop(executionCtx)
 }
 
 // Resume continues a run from its latest snapshot (nil = rebuild from RUN_STARTED).
@@ -326,6 +348,10 @@ func (a *AgentLoop) loop(ctx context.Context) (*RunResult, error) {
 	}()
 	interrupt := func() (*RunResult, error) {
 		interrupted = true
+		if err := a.leaseFailure(); err != nil {
+			result.Error = err.Error()
+			return result, err
+		}
 		result.Error = "interrupted"
 		return result, runCtx.Err()
 	}
@@ -393,6 +419,12 @@ func (a *AgentLoop) loop(ctx context.Context) (*RunResult, error) {
 			result.ToolsCalled++
 			toolResult, err := a.executeToolCall(stepCtx, toolCall)
 			if err != nil {
+				if errors.Is(err, ErrLeaseLost) || errors.Is(err, ErrToolOutcomeUnknown) {
+					stepCancel()
+					interrupted = true
+					result.Error = err.Error()
+					return result, err
+				}
 				if errors.Is(err, ErrSuspended) {
 					stepCancel()
 					interrupted = true
@@ -434,7 +466,11 @@ func llmDedupeKey(step int) string { return fmt.Sprintf("llm:%d", step) }
 // tool_call_ids are stable across restarts.
 func (a *AgentLoop) completeStep(ctx context.Context) (ChatMessage, string, error) {
 	key := llmDedupeKey(a.step)
-	if ev, _ := a.store.GetEventByDedupeKey(ctx, a.runID, key); ev != nil {
+	ev, err := a.store.GetEventByDedupeKey(ctx, a.runID, key)
+	if err != nil {
+		return ChatMessage{}, "", fmt.Errorf("lookup journaled LLM call %q: %w", key, err)
+	}
+	if ev != nil {
 		if p, ok := ev.Payload.(*RunEventPayload); ok && p != nil && p.Message != nil {
 			return *p.Message, p.FinishReason, nil
 		}
@@ -463,8 +499,8 @@ func (a *AgentLoop) completeStep(ctx context.Context) (ChatMessage, string, erro
 }
 
 // heartbeatLoop extends the lease periodically
-func (a *AgentLoop) heartbeatLoop(ctx context.Context, runID RunID) {
-	ticker := time.NewTicker(10 * time.Second)
+func (a *AgentLoop) heartbeatLoop(ctx context.Context, runID RunID, cancel context.CancelFunc) {
+	ticker := time.NewTicker(a.leaseHeartbeatInterval)
 	defer ticker.Stop()
 
 	for {
@@ -472,8 +508,10 @@ func (a *AgentLoop) heartbeatLoop(ctx context.Context, runID RunID) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := a.store.ExtendLease(context.Background(), runID, a.workerID, 30*time.Second); err != nil {
-				return // Lost lease, exit
+			if err := a.store.ExtendLease(context.Background(), runID, a.workerID, a.leaseDuration); err != nil {
+				a.recordLeaseFailure(err)
+				cancel()
+				return
 			}
 		}
 	}
@@ -500,12 +538,13 @@ func (a *AgentLoop) checkpointIfNeeded(ctx context.Context, force bool) {
 
 	// Save checkpoint
 	if err := a.checkpoint.Checkpoint(ctx, snap); err != nil {
-		// Log error but don't fail the run
-		_ = err
+		// A CHECKPOINT_SAVED event is a claim about recovery state. Do not emit
+		// that claim when the snapshot write did not commit.
+		return
 	}
 
 	// Emit checkpoint event
-	a.runLog.EmitCheckpoint(a.runID, fmt.Sprintf("step_%d", a.step), nil)
+	_ = a.runLog.EmitCheckpoint(a.runID, fmt.Sprintf("step_%d", a.step), nil)
 }
 
 // ============================================================================
@@ -516,6 +555,9 @@ func (a *AgentLoop) checkpointIfNeeded(ctx context.Context, force bool) {
 // Uses two-phase protocol: ToolPlanned -> execute -> ToolResult
 // This enables idempotent replay during recovery
 func (a *AgentLoop) executeToolCall(ctx context.Context, toolCall ToolCall) (string, error) {
+	if err := a.leaseFailure(); err != nil {
+		return "", err
+	}
 	toolName := toolCall.Function.Name
 	argsJSON := toolCall.Function.Arguments
 	toolCallID := toolCall.ID // LLM-generated tool call ID for AG-UI
@@ -532,7 +574,11 @@ func (a *AgentLoop) executeToolCall(ctx context.Context, toolCall ToolCall) (str
 	dedupeKey := toolDedupeKey(a.step, toolCallID)
 
 	// Already journaled (resume): replay the outcome instead of re-running
-	if ev, _ := a.store.GetEventByDedupeKey(ctx, a.runID, dedupeKey); ev != nil {
+	ev, err := a.store.GetEventByDedupeKey(ctx, a.runID, dedupeKey)
+	if err != nil {
+		return "", fmt.Errorf("lookup journaled tool result %q: %w", dedupeKey, err)
+	}
+	if ev != nil {
 		if p, ok := ev.Payload.(*RunEventPayload); ok && p != nil {
 			if ev.Type == RunEventToolCallFailed {
 				return "", fmt.Errorf("%s", cmp.Or(p.Error, "tool failed"))
@@ -548,17 +594,27 @@ func (a *AgentLoop) executeToolCall(ctx context.Context, toolCall ToolCall) (str
 	}
 
 	startTime := time.Now()
-	started := func() {
-		a.runLog.EmitToolCallWithID(a.runID, MsgID(a.step), AgentID(1), ToolID(0), toolCallID, toolName, args, true)
+	started := func() error {
+		if err := a.runLog.EmitToolCallWithID(a.runID, MsgID(a.step), AgentID(1), ToolID(0), toolCallID, toolName, args, true); err != nil {
+			return fmt.Errorf("journal tool start %q: %w", toolCallID, err)
+		}
+		if err := a.leaseFailure(); err != nil {
+			return err
+		}
+		return nil
 	}
 
 	// Check policy
 	decision := a.policy.Evaluate(a.config.Mode, toolName, args)
 
 	if !decision.Allow {
-		started()
-		a.emitToolResultWithDedupe(toolCallID, toolName, dedupeKey,
-			map[string]any{"error": decision.Reason}, time.Since(startTime), true)
+		if err := started(); err != nil {
+			return "", err
+		}
+		if err := a.emitToolResultWithDedupe(toolCallID, toolName, dedupeKey,
+			map[string]any{"error": decision.Reason}, time.Since(startTime), true); err != nil {
+			return "", a.terminalJournalFailure(toolName, err)
+		}
 		return "", fmt.Errorf("denied by policy: %s", decision.Reason)
 	}
 
@@ -568,21 +624,33 @@ func (a *AgentLoop) executeToolCall(ctx context.Context, toolCall ToolCall) (str
 			return "", err // ErrSuspended: the run parks until POST /approve|reject
 		}
 		if !approved {
-			started()
-			a.emitToolResultWithDedupe(toolCallID, toolName, dedupeKey,
-				map[string]any{"error": "rejected by user: " + reason}, time.Since(startTime), true)
+			if err := started(); err != nil {
+				return "", err
+			}
+			if err := a.emitToolResultWithDedupe(toolCallID, toolName, dedupeKey,
+				map[string]any{"error": "rejected by user: " + reason}, time.Since(startTime), true); err != nil {
+				return "", a.terminalJournalFailure(toolName, err)
+			}
 			return "", fmt.Errorf("rejected by user: %s", reason)
 		}
 	}
 	// TOOL_CALL_STARTED is journaled here, after the gate, so a call parked on approval
 	// is not an "interrupted tool" for recovery.
-	started()
+	if err := started(); err != nil {
+		return "", err
+	}
 
 	// =========================================================================
 	// Phase 2: Execute the tool
 	// =========================================================================
 	result, err := a.executeTool(ctx, toolName, args)
 	duration := time.Since(startTime)
+	if ctx.Err() != nil {
+		if leaseErr := a.leaseFailure(); leaseErr != nil {
+			return "", leaseErr
+		}
+		return "", ctx.Err()
+	}
 
 	// =========================================================================
 	// Phase 3: Emit ToolResult (with dedupe_key for recovery verification)
@@ -591,8 +659,10 @@ func (a *AgentLoop) executeToolCall(ctx context.Context, toolCall ToolCall) (str
 		if ctx.Err() == context.Canceled {
 			return "", err // interrupted, not failed: recovery decides (idempotent → re-run, else needs_review)
 		}
-		a.emitToolResultWithDedupe(toolCallID, toolName, dedupeKey,
-			map[string]any{"error": err.Error()}, duration, true)
+		if jerr := a.emitToolResultWithDedupe(toolCallID, toolName, dedupeKey,
+			map[string]any{"error": err.Error()}, duration, true); jerr != nil {
+			return "", a.terminalJournalFailure(toolName, jerr)
+		}
 		return "", err
 	}
 
@@ -608,13 +678,17 @@ func (a *AgentLoop) executeToolCall(ctx context.Context, toolCall ToolCall) (str
 			if ctx.Err() != nil {
 				return "", ctx.Err() // interrupted mid-mirror: recovery decides
 			}
-			a.emitToolResultWithDedupe(toolCallID, toolName, dedupeKey,
-				map[string]any{"error": "workspace effects not durable: " + serr.Error()}, duration, true)
+			if jerr := a.emitToolResultWithDedupe(toolCallID, toolName, dedupeKey,
+				map[string]any{"error": "workspace effects not durable: " + serr.Error()}, duration, true); jerr != nil {
+				return "", a.terminalJournalFailure(toolName, jerr)
+			}
 			return "", fmt.Errorf("workspace effects not durable: %w", serr)
 		}
 	}
 
-	a.emitToolResultWithDedupe(toolCallID, toolName, dedupeKey, result, duration, false)
+	if err := a.emitToolResultWithDedupe(toolCallID, toolName, dedupeKey, result, duration, false); err != nil {
+		return "", a.terminalJournalFailure(toolName, err)
+	}
 	return result, nil
 }
 
@@ -625,7 +699,7 @@ func toolDedupeKey(step int, toolCallID string) string {
 
 // emitToolResultWithDedupe journals the tool result under its dedupe key so a
 // replayed step can never record it twice.
-func (a *AgentLoop) emitToolResultWithDedupe(toolCallID, toolName, dedupeKey string, output any, duration time.Duration, isError bool) {
+func (a *AgentLoop) emitToolResultWithDedupe(toolCallID, toolName, dedupeKey string, output any, duration time.Duration, isError bool) error {
 	typ := RunEventToolCallCompleted
 	payload := &RunEventPayload{ToolCallID: toolCallID, ToolName: toolName, Output: output, DurationMs: duration.Milliseconds()}
 	if isError {
@@ -634,7 +708,37 @@ func (a *AgentLoop) emitToolResultWithDedupe(toolCallID, toolName, dedupeKey str
 			payload.Error, _ = m["error"].(string)
 		}
 	}
-	a.runLog.Emit(&RunEvent{RunID: a.runID, Type: typ, Correlation: MsgID(a.step), AgentID: 1, DedupeKey: dedupeKey, Payload: payload})
+	return a.runLog.Emit(&RunEvent{RunID: a.runID, Type: typ, Correlation: MsgID(a.step), AgentID: 1, DedupeKey: dedupeKey, Payload: payload})
+}
+
+func (a *AgentLoop) terminalJournalFailure(toolName string, journalErr error) error {
+	err := fmt.Errorf("%w: tool %q terminal result append failed: %w", ErrToolOutcomeUnknown, toolName, journalErr)
+	if !a.config.Tools.Idempotent(toolName) {
+		if parkErr := a.store.SetRunStatus(context.Background(), a.runID, RunStatusNeedsReview, "tool_review", err.Error()); parkErr != nil {
+			return fmt.Errorf("%w; also failed to park run for review: %v", err, parkErr)
+		}
+	}
+	return err
+}
+
+func (a *AgentLoop) recordLeaseFailure(cause error) {
+	a.leaseMu.Lock()
+	defer a.leaseMu.Unlock()
+	if a.leaseErr == nil {
+		a.leaseErr = fmt.Errorf("%w: %v", ErrLeaseLost, cause)
+	}
+}
+
+func (a *AgentLoop) clearLeaseFailure() {
+	a.leaseMu.Lock()
+	a.leaseErr = nil
+	a.leaseMu.Unlock()
+}
+
+func (a *AgentLoop) leaseFailure() error {
+	a.leaseMu.RLock()
+	defer a.leaseMu.RUnlock()
+	return a.leaseErr
 }
 
 // ErrSuspended: the run parked on a durable approval; the caller must not end the run.
@@ -649,10 +753,26 @@ func ApprovalDedupeKey(requestID string) string { return "approval:" + requestID
 func (a *AgentLoop) requestApproval(ctx context.Context, toolCallID string, toolName string, args map[string]any) (approved bool, reason string, err error) {
 	reqKey := "approval-req:" + toolDedupeKey(a.step, toolCallID)
 	var requestID string
-	if ev, _ := a.store.GetEventByDedupeKey(ctx, a.runID, reqKey); ev != nil {
-		requestID = ev.Payload.(*RunEventPayload).RequestID
-		if d, _ := a.store.GetEventByDedupeKey(ctx, a.runID, ApprovalDedupeKey(requestID)); d != nil {
-			return d.Type == RunEventConfirmationApproved, d.Payload.(*RunEventPayload).Error, nil
+	ev, err := a.store.GetEventByDedupeKey(ctx, a.runID, reqKey)
+	if err != nil {
+		return false, "", fmt.Errorf("lookup approval request %q: %w", reqKey, err)
+	}
+	if ev != nil {
+		payload, ok := ev.Payload.(*RunEventPayload)
+		if !ok || payload == nil {
+			return false, "", fmt.Errorf("approval request %q has invalid journal payload", reqKey)
+		}
+		requestID = payload.RequestID
+		d, err := a.store.GetEventByDedupeKey(ctx, a.runID, ApprovalDedupeKey(requestID))
+		if err != nil {
+			return false, "", fmt.Errorf("lookup approval decision %q: %w", requestID, err)
+		}
+		if d != nil {
+			payload, ok := d.Payload.(*RunEventPayload)
+			if !ok || payload == nil {
+				return false, "", fmt.Errorf("approval decision %q has invalid journal payload", requestID)
+			}
+			return d.Type == RunEventConfirmationApproved, payload.Error, nil
 		}
 	} else {
 		requestID = uuid.New().String()

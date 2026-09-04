@@ -12,6 +12,7 @@ package server
 import (
 	"cmp"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,7 +60,7 @@ func DefaultServerConfig() ServerConfig {
 	homeDir, _ := os.UserHomeDir()
 	return ServerConfig{
 		Port:          4245,
-		Host:          "0.0.0.0",
+		Host:          "127.0.0.1",
 		DBPath:        filepath.Join(homeDir, ".agentd", "agentd.db"),
 		DefaultMode:   "BUILD",
 		LLMBaseURL:    "http://localhost:8080/v1", // llama.cpp default
@@ -96,6 +97,12 @@ type runState struct {
 }
 
 func NewServer(config ServerConfig) (*Server, error) {
+	workspaceRoot, err := canonicalWorkspaceRoot(config.WorkspaceRoot)
+	if err != nil {
+		return nil, fmt.Errorf("invalid configured workspace root: %w", err)
+	}
+	config.WorkspaceRoot = workspaceRoot
+
 	// Create store (SQLite in agentd standalone; the vault wrap key, when
 	// configured, enables run_secrets — spec C.2.3).
 	storeCfg := core.DefaultSQLiteStoreConfig(config.DBPath)
@@ -141,19 +148,21 @@ func (s *Server) Close() error {
 // ============================================================================
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// CORS headers
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+	// This API can execute shell and file tools. Cross-origin browser access is
+	// intentionally disabled; same-origin requests and server-side clients do
+	// not require CORS response headers.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 
 	if r.Method == "OPTIONS" {
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
 	// Opt-in bearer auth (the deck already sends Authorization when AGENT_TS_TOKEN/DECK_TOKEN is set).
 	if s.config.Token != "" && r.URL.Path != "/health" {
-		if r.Header.Get("Authorization") != "Bearer "+s.config.Token {
+		if !validBearerToken(r.Header.Get("Authorization"), s.config.Token) {
 			writeError(w, http.StatusUnauthorized, "invalid or missing bearer token")
 			return
 		}
@@ -188,6 +197,83 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func validBearerToken(header, token string) bool {
+	if token == "" {
+		return true
+	}
+	expected := "Bearer " + token
+	if len(header) != len(expected) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(header), []byte(expected)) == 1
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSpace(strings.Trim(host, "[]"))
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func validateListenSecurity(config ServerConfig) error {
+	if !isLoopbackHost(config.Host) && strings.TrimSpace(config.Token) == "" {
+		return fmt.Errorf("refusing non-loopback host %q without AGENTD_TOKEN", config.Host)
+	}
+	return nil
+}
+
+func canonicalWorkspaceRoot(root string) (string, error) {
+	if strings.TrimSpace(root) == "" {
+		return "", errors.New("workspace root is empty")
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(real)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("not a directory")
+	}
+	return filepath.Clean(real), nil
+}
+
+// resolveWorkspaceRoot treats relative request paths as children of the
+// configured root and rejects traversal and symlink escapes.
+func resolveWorkspaceRoot(baseRoot, requested string) (string, error) {
+	base, err := canonicalWorkspaceRoot(baseRoot)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(requested) == "" {
+		return base, nil
+	}
+	candidate := requested
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(base, candidate)
+	}
+	real, err := canonicalWorkspaceRoot(candidate)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(base, real)
+	if err != nil {
+		return "", err
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", errors.New("workspace root escapes configured root")
+	}
+	return real, nil
 }
 
 // matchPath checks if path matches pattern with * wildcards
@@ -491,9 +577,10 @@ func (s *Server) handleStartRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Apply defaults
-	workspace := req.WorkspaceRoot
-	if workspace == "" {
-		workspace = s.config.WorkspaceRoot
+	workspace, err := resolveWorkspaceRoot(s.config.WorkspaceRoot, req.WorkspaceRoot)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "workspace_root must resolve inside the configured workspace")
+		return
 	}
 	mode := req.Mode
 	if mode == "" {
@@ -1490,6 +1577,11 @@ type loopParams struct {
 
 // newLoop is the one place a loop is built: HTTP start, resume, and CLI all use it.
 func (s *Server) newLoop(p loopParams) (*core.AgentLoop, error) {
+	workspace, err := resolveWorkspaceRoot(s.config.WorkspaceRoot, p.workspace)
+	if err != nil {
+		return nil, fmt.Errorf("workspace is outside configured root: %w", err)
+	}
+	p.workspace = workspace
 	ws, err := core.NewWorkspace(core.DefaultWorkspaceConfig(p.workspace))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create workspace: %w", err)
@@ -1846,6 +1938,9 @@ func trunc(s string, n int) string {
 
 // Run serves config until SIGINT/SIGTERM.
 func Run(config ServerConfig) error {
+	if err := validateListenSecurity(config); err != nil {
+		return err
+	}
 	// Create server
 	server, err := NewServer(config)
 	if err != nil {
