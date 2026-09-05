@@ -398,16 +398,25 @@ func (a *AgentLoop) loop(ctx context.Context) (*RunResult, error) {
 		}
 		stepCtx, stepCancel := context.WithTimeout(runCtx, stepTimeout)
 
+		// Capture the transcript before the assistant turn. A suspension during
+		// approval must checkpoint this exact pre-step context so a resumed
+		// replay can append the journaled assistant message and continue with the
+		// original system/user messages intact.
+		a.stepMsgBase = len(a.messages)
 		msg, finishReason, err := a.completeStep(stepCtx)
 		if err != nil {
 			stepCancel()
+			if errors.Is(err, ErrSuspended) {
+				interrupted = true
+				result.Error = "awaiting delegated dependency"
+				return result, err
+			}
 			if runCtx.Err() == context.Canceled {
 				return interrupt()
 			}
 			result.Error = fmt.Sprintf("LLM error: %v", err)
 			return result, err
 		}
-		a.stepMsgBase = len(a.messages)
 		a.messages = append(a.messages, msg)
 
 		if finishReason == "stop" && len(msg.ToolCalls) == 0 {

@@ -111,6 +111,11 @@ const (
 // matches it with errors.Is to tell "no wrap key mounted" from a real fault.
 var ErrVaultDisabled = core.ErrVaultDisabled
 
+// ErrSuspended is returned when a run deliberately yields its fabric attempt
+// (approval or delegated dependency). Hosts must let this propagate without
+// ending the run; the durable ledger supplies the later resume.
+var ErrSuspended = core.ErrSuspended
+
 // The run handler signature RecoveryService calls when a run is ready to
 // resume (the host rebuilds the loop and calls Resume).
 type RunHandler = func(ctx context.Context, runID RunID, snapshot *Snapshot, afterSeq uint64) error

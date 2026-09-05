@@ -286,10 +286,13 @@ func (rs *RecoveryService) recoverRun(ctx context.Context, runID RunID) error {
 	if !acquired {
 		return ErrLeaseHeld
 	}
+	// The handler runs under this recovery lease. Always release it when the
+	// handler returns, including a deliberate suspension; otherwise a parked
+	// run waits for the full TTL before another worker can resume it.
+	defer func() { _ = rs.store.ReleaseLease(context.Background(), runID, rs.config.WorkerID) }()
 
 	snapshot, afterSeq, analysis, err := rs.analyze(ctx, runID)
 	if err != nil {
-		rs.store.ReleaseLease(ctx, runID, rs.config.WorkerID)
 		return err
 	}
 
@@ -298,10 +301,8 @@ func (rs *RecoveryService) recoverRun(ctx context.Context, runID RunID) error {
 		// Mark as needs_review
 		reason := fmt.Sprintf("incomplete non-idempotent tools: %v", analysis.IncompleteNonIdempotent)
 		if err := rs.store.SetRunStatus(ctx, runID, RunStatusNeedsReview, "tool_review", reason); err != nil {
-			rs.store.ReleaseLease(ctx, runID, rs.config.WorkerID)
 			return err
 		}
-		rs.store.ReleaseLease(ctx, runID, rs.config.WorkerID)
 		return nil // Wait for human review
 	}
 
@@ -344,6 +345,12 @@ func (rs *RecoveryService) recoverRun(ctx context.Context, runID RunID) error {
 			default:
 			}
 			if errors.Is(err, context.Canceled) {
+				return err
+			}
+			// A delegated child/approval deliberately yielded the fabric attempt;
+			// this is resumable state, not a failed agent run. Let the host park
+			// the outer task without overwriting the durable run status.
+			if errors.Is(err, ErrSuspended) {
 				return err
 			}
 			rs.store.SetRunStatus(ctx, runID, RunStatusFailed, "", err.Error())
