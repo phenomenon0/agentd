@@ -113,7 +113,7 @@ func TestForeignPayloadKeepsTheHarnesssOwnVocabulary(t *testing.T) {
 			"payload": map[string]any{
 				"tool_name":           "Bash",
 				"permission_decision": "allow",
-				"cwd":                 "/home/omen",
+				"cwd":                 "/tmp/work",
 				"hook_event_name":     "PostToolUse",
 			},
 		}},
